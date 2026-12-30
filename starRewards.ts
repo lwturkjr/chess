@@ -194,18 +194,19 @@ export const BONUS_MODE_PLACEHOLDERS: BonusModePlaceholder[] = [
     id: 'beginner_bots',
     rewardId: 'mode:beginner_bots',
     name: 'Bots',
-    shortTeaser: 'Beginner & Advanced · 450–1950',
+    shortTeaser: 'Beginner, Advanced & Unorthodox · 450–1950',
     description:
-      'Play full rule-accurate 8×8 chess matches against 5 tiered AI opponents across Beginner (Curious Novice 450, Tactical Learner 850, Club Challenger 1200) and Advanced (Tournament Tactician 1650, Tony 1950).',
+      'Play full rule-accurate 8×8 chess matches against 8 tiered AI opponents across Beginner (Curious Novice 450, Tactical Learner 850, Club Challenger 1200), Advanced (Tournament Tactician 1650 + Club Regulars: Tony 1950, Diego 1950, Richard 1950), and Unorthodox (Lloyd 1500).',
     requiredStars: BEGINNER_BOTS_REQUIRED_STARS,
     accent: '#6E9CE8',
     bgTint: 'rgba(110, 156, 232, 0.14)',
     borderTint: 'rgba(110, 156, 232, 0.42)',
     isPlayable: true,
-    playableBotsCount: 5,
+    playableBotsCount: 8,
     highlights: [
       'Beginner (3): Curious Novice (450), Tactical Learner (850), Club Challenger (1200)',
-      'Advanced (2): Tournament Tactician (1650), Tony (1950 · async Zobrist TT)',
+      'Advanced (4): Tournament Tactician (1650) + Club Regulars (Tony, Diego & Richard · 1950)',
+      'Unorthodox (1): Lloyd (1500) — Bird, Classical Dutch & Marshall Scandinavian',
       'Full rules: castling, en passant, promotions, draw offers, PGN export & W·D·L',
     ],
   },
@@ -341,7 +342,7 @@ export const ALL_STAR_REWARDS: StarRewardItem[] = [
     name: m.name,
     shortDesc: m.isPlayable
       ? m.playableBotsCount
-        ? `PLAYABLE · ${m.playableBotsCount} Bots (Beginner & Advanced · 450–1950)`
+        ? `PLAYABLE · ${m.playableBotsCount} Bots (Beginner, Advanced & Unorthodox · 450–1950)`
         : `PLAYABLE · ${m.playableDrillsCount ?? 2} Theoretical Rook Endgame Drills`
       : m.shortTeaser,
     requiredStars: m.requiredStars,

@@ -42,7 +42,10 @@ export type SaveBotId =
   | 'tactical_learner'
   | 'club_challenger'
   | 'tournament_tactician'
-  | 'strongest';
+  | 'strongest'
+  | 'diego'
+  | 'richard'
+  | 'lloyd';
 
 export const ALL_SAVE_BOT_IDS: ReadonlyArray<SaveBotId> = [
   'curious_novice',
@@ -50,6 +53,9 @@ export const ALL_SAVE_BOT_IDS: ReadonlyArray<SaveBotId> = [
   'club_challenger',
   'tournament_tactician',
   'strongest',
+  'diego',
+  'richard',
+  'lloyd',
 ];
 
 export interface SaveLevelRecord {
@@ -90,6 +96,9 @@ export interface SaveBotsSection {
   club_challenger: SaveBotRecord;
   tournament_tactician: SaveBotRecord;
   strongest: SaveBotRecord;
+  diego: SaveBotRecord;
+  richard: SaveBotRecord;
+  lloyd: SaveBotRecord;
 }
 
 export interface SaveSettingsSection {
@@ -146,6 +155,9 @@ export function createDefaultSaveData(): SquareOneSaveData {
       club_challenger: {wins: 0, draws: 0, losses: 0},
       tournament_tactician: {wins: 0, draws: 0, losses: 0},
       strongest: {wins: 0, draws: 0, losses: 0},
+      diego: {wins: 0, draws: 0, losses: 0},
+      richard: {wins: 0, draws: 0, losses: 0},
+      lloyd: {wins: 0, draws: 0, losses: 0},
     },
     settings: {
       pieceSet: 'flat',
@@ -614,6 +626,9 @@ export function normalizeSaveData(raw: unknown): SquareOneSaveData {
       club_challenger: sanitizeBotRecord(rawBots.club_challenger),
       tournament_tactician: sanitizeBotRecord(rawBots.tournament_tactician),
       strongest: sanitizeBotRecord(rawBots.strongest),
+      diego: sanitizeBotRecord(rawBots.diego),
+      richard: sanitizeBotRecord(rawBots.richard),
+      lloyd: sanitizeBotRecord(rawBots.lloyd),
     },
     settings: {
       pieceSet,
@@ -671,6 +686,9 @@ function convertLegacySaveObject(raw: unknown): SquareOneSaveData | null {
       club_challenger: sanitizeBotRecord(rawBotStats.club_challenger),
       tournament_tactician: sanitizeBotRecord(rawBotStats.tournament_tactician),
       strongest: sanitizeBotRecord(rawBotStats.strongest),
+      diego: sanitizeBotRecord(rawBotStats.diego),
+      richard: sanitizeBotRecord(rawBotStats.richard),
+      lloyd: sanitizeBotRecord(rawBotStats.lloyd),
     },
     settings: {
       pieceSet,
@@ -756,6 +774,9 @@ function mergeSaveData(
         canonical.bots.strongest,
         legacy.bots.strongest,
       ),
+      diego: mergeBotRecords(canonical.bots.diego, legacy.bots.diego),
+      richard: mergeBotRecords(canonical.bots.richard, legacy.bots.richard),
+      lloyd: mergeBotRecords(canonical.bots.lloyd, legacy.bots.lloyd),
     },
     settings: hasCanonicalSettings ? canonical.settings : legacy.settings,
   };

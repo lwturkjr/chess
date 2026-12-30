@@ -2368,7 +2368,7 @@ export default function ChapterMapHub({
                             : 'text-[#A8F0D2] font-semibold whitespace-nowrap'
                         }>
                         {isBotsMode
-                          ? `${bonus.playableBotsCount ?? 5} Bots`
+                          ? `${bonus.playableBotsCount ?? 8} Bots`
                           : `${bonus.playableDrillsCount ?? 2} Drills`}
                       </span>
                     </div>

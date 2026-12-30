@@ -9,9 +9,29 @@ import {BotId} from './chapterProgression';
 
 export type BotQuipEvent =
   | 'matchStart'
+  | 'blunderNudge'
+  | 'playOn'
+  | 'timeTrouble'
+  | 'resignMate'
+  | 'flagWin'
+  | 'flagLoss'
   | 'botCapture'
   | 'playerBigCapture'
   | 'botCheck'
+  | 'botDownMaterial'
+  | 'endgameDrawOffer'
+  | 'endgameDrawDeclined'
+  | 'easterEggSideline'
+  | 'easterEggLongEndgame'
+  | 'easterEggFlankPawn'
+  | 'easterEggSmithMorra'
+  | 'easterEggMiddlegameCalc'
+  | 'easterEggLloydBird'
+  | 'easterEggLloydDutch'
+  | 'easterEggLloydThreePawns'
+  | 'easterEggLloydKingsGambit'
+  | 'easterEggLloydMuzio'
+  | 'easterEggLloydBdgRasa'
   | 'botWin'
   | 'playerWin'
   | 'draw'
@@ -170,6 +190,15 @@ export const BOT_DIALOGUE: Record<BotId, BotQuipPools> = {
       'Check. Watch that back rank, pal.',
       'Knock, knock—say hello to your King.',
     ],
+    botDownMaterial: [
+      "Down a piece? Good, now it's a fair fight.",
+      'You still gotta checkmate me, pal.',
+      "Don't celebrate yet, kid—I've swindled worse than this.",
+    ],
+    easterEggFlankPawn: [
+      'Nice little shelter you built over there.',
+      "Let's crack open that h-file, pal.",
+    ],
     undoBlocked: [
       "What part of 'no takebacks' didn't you hear, pal?",
       'Touch-move on the boardwalk!',
@@ -186,6 +215,158 @@ export const BOT_DIALOGUE: Record<BotId, BotQuipPools> = {
       'Fair play. You earned that one.',
     ],
     draw: ['A draw? Alright, we split the pot. Run it back.'],
+  },
+
+  diego: {
+    matchStart: [
+      "No stress tonight—if you hang a piece, I'll let you know.",
+      'Just a friendly club game. Takebacks are always on the table.',
+      "Let's get some good practice in—I've got your back on big blunders.",
+    ],
+    blunderNudge: [
+      'Whoa, hold on—you sure about that one? Take it back if you want.',
+      'Psst... might want to look at the board one more time before I move.',
+      "Hey, it's club night, not a tournament. Hit Take it back—I won't tell Tony.",
+      "I'm keeping my hands off the pieces for a second. Give that square another look.",
+    ],
+    playOn: [
+      "Fair enough—maybe you see a sacrifice I don't!",
+      'Alright, bold choice. Here we go.',
+      'Playing it out? I respect it.',
+    ],
+    botCapture: [
+      "I'll take that one—solid position.",
+      'Snagging that piece, good battle so far.',
+      "Nice try, but I've got that square covered.",
+    ],
+    playerBigCapture: [
+      'Ooh, clean grab! Nice find.',
+      'Haha, walked right into that one—well played.',
+      "Good eye! That's what I like to see.",
+    ],
+    botCheck: [
+      "Check—let's see how you defend this.",
+      'Putting a little pressure on your King.',
+      'Check! Watch the back rank.',
+    ],
+    easterEggSmithMorra: ['Hope you studied the Smith-Morra!'],
+    easterEggMiddlegameCalc: [
+      'My coach told me to keep the tension here...',
+      'Alright, let me actually calculate this one.',
+    ],
+    botWin: [
+      'Good game! Want to run it back and try a different line?',
+      'Checkmate—you played a really solid match though.',
+    ],
+    playerWin: [
+      'Awesome game! You totally earned that win.',
+      "Nice checkmate! You're getting dangerous.",
+    ],
+    draw: ['Solid draw! Great sparring session.'],
+  },
+
+  richard: {
+    matchStart: [
+      "Good evening—let's have a solid game.",
+      'Just practical chess tonight. Good luck.',
+      "Nothing fancy—let's play a clean one.",
+    ],
+    timeTrouble: [
+      'Oof, burned too much time in the middlegame—living on the 3-second delay now.',
+      'Down under two minutes... gotta pick up the pace.',
+      "Clock's getting low—time to rely on instinct.",
+    ],
+    flagWin: [
+      'Looks like your flag fell—good battle! Ready for another?',
+      'Time! Tough way to end a close game. Well played.',
+    ],
+    flagLoss: [
+      'Ah, my flag dropped! Good game—you kept the pressure on.',
+      "Out of time! Well played—I'll manage the clock better next round.",
+    ],
+    botCapture: [
+      "I'll take that—just keeping it practical.",
+      'Looks like that piece was loose.',
+      'Clean capture. Moving on.',
+    ],
+    playerBigCapture: [
+      'Good eye—I rushed that one.',
+      'Fair enough, completely missed that.',
+      "Well spotted. I'll have to fight back.",
+    ],
+    botCheck: [
+      'Check. Keeping it simple.',
+      'Check—just buying a little time on the clock.',
+      "Check. Let's see where your King goes.",
+    ],
+    endgameDrawOffer: [
+      "Looks like we're in for a long endgame—care to shake on a draw?",
+      'Dead even from here. Want to split the point?',
+    ],
+    endgameDrawDeclined: ["Fair enough—let's play it out!"],
+    easterEggSideline: [
+      'Just keeping things practical.',
+      'A little Tuesday-night sideline for you.',
+    ],
+    easterEggLongEndgame: [
+      "Hope you've got time—I don't mind a 70-move grind.",
+    ],
+    resignMate: [
+      "Ah, that's unstoppable—you saw that mate before I did. I resign, good game!",
+      'Well played! I completely missed that mate. Good game!',
+    ],
+    botWin: [
+      'Good game—thanks for the match.',
+      'Checkmate. Solid battle, happy to play again.',
+    ],
+    playerWin: [
+      'Well played—great finish!',
+      'Nice game, you outplayed me there.',
+    ],
+    draw: ['Fair draw. Good practical game.'],
+  },
+
+  lloyd: {
+    matchStart: [
+      "Don't play the rating—play the position.",
+      "Theory? Where we're going, we don't need theory.",
+      'Welcome to the Unorthodox shelf. Hope you like f-pawns.',
+    ],
+    easterEggLloydBird: ["Prepped for 1. e4, didn't you?"],
+    easterEggLloydDutch: ['No 1. e4? Alright, Classical Dutch it is.'],
+    easterEggLloydThreePawns: [
+      "Three pawns in the center—let's see if your setup holds!",
+    ],
+    easterEggLloydKingsGambit: [
+      "From's Gambit? Surprise—welcome to the King's Gambit!",
+    ],
+    easterEggLloydMuzio: ['You can have the knight!'],
+    easterEggLloydBdgRasa: [
+      "You didn't think I'd leave the f-pawn at home just because I played 1. e4, did you?",
+    ],
+    botCapture: [
+      "I'll take that—built the capture logic myself, after all.",
+      "Loose pieces drop off! (Check the Field Guide if you don't believe me.)",
+      "Don't mind if I scoop that up.",
+    ],
+    playerBigCapture: [
+      'Oof—walked right into that one. Good find!',
+      "Alright, alright, you've been doing your tactics drills.",
+      'Okay, now I actually have to focus.',
+    ],
+    botCheck: [
+      'Check! Watch that diagonal.',
+      'Putting a little pressure on the King.',
+    ],
+    botWin: [
+      'Good game! Hope you studied the Bird drill in Chapter 12.',
+      'GG! Unorthodox chess strikes again—rematch?',
+    ],
+    playerWin: [
+      'Clean win! Looks like the student beat the app creator.',
+      'Well played—you handled the offbeat stuff like a pro. GG!',
+    ],
+    draw: ["Hard-fought draw! I'll take it—run it back?"],
   },
 };
 

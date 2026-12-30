@@ -31,7 +31,13 @@ import {
   suggestHintMove,
 } from './beginnerBot';
 import {BotQuipEvent, pickBotQuip} from './botDialogue';
-import {pickStrongestMoveAsync} from './strongestEngine';
+import {lookupOpeningBookMove, OPENING_BOOK_MAX_PLY} from './openingBook';
+import {
+  evaluateForBlunderNudge,
+  isRichardTimeScramble,
+  isUnstoppableMateInOneForOpponent,
+  pickStrongestMoveAsync,
+} from './strongestEngine';
 import {
   BotId,
   BotMatchRecord,
@@ -54,7 +60,9 @@ import {
   generateBotMatchPgn,
   getLegalMovesForState,
   getPgnResultToken,
+  hasSufficientMatingMaterial,
   isColorInCheck,
+  isInsufficientMaterial,
   opposite,
   PromoPiece,
 } from './chessRules';
@@ -147,6 +155,138 @@ const PROMO_OPTIONS: ReadonlyArray<{
   {type: 'bishop', label: 'Bishop', desc: 'Diagonals', keyNum: '3'},
   {type: 'knight', label: 'Knight', desc: 'L-leaps', keyNum: '4'},
 ];
+
+// --- RICHARD (1950) ONLY: Club-Night Digital Chess Clock (12:00 + 3s Simple Delay) ---
+const RICHARD_INITIAL_CLOCK_SEC = 720.0;
+const RICHARD_DELAY_SEC = 3.0;
+const RICHARD_LOW_CLOCK_SEC = 120.0;
+const RICHARD_CRITICAL_CLOCK_SEC = 30.0;
+const RICHARD_TENTHS_THRESHOLD_SEC = 20.0;
+
+interface RichardClockSnapshot {
+  ply: number;
+  playerClock: number;
+  botClock: number;
+}
+
+function clampClockSec(sec: number): number {
+  if (!Number.isFinite(sec)) return RICHARD_INITIAL_CLOCK_SEC;
+  return Math.max(0, Math.min(RICHARD_INITIAL_CLOCK_SEC, sec));
+}
+
+function formatClockDisplay(seconds: number): string {
+  const s = Math.max(0, seconds);
+  if (s <= 0) return '0:00';
+  if (s < RICHARD_TENTHS_THRESHOLD_SEC) {
+    const whole = Math.floor(s);
+    const tenths = Math.floor((s - whole) * 10);
+    return `0:${String(whole).padStart(2, '0')}.${tenths}`;
+  }
+  const roundedUp = Math.ceil(s - 1e-6);
+  const mins = Math.floor(roundedUp / 60);
+  const secs = roundedUp % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function computeRichardSimulatedThinkSec(
+  preMovePly: number,
+  richardClockSec: number,
+): number {
+  if (richardClockSec < RICHARD_LOW_CLOCK_SEC) {
+    return 2 + Math.random() * 4; // Time scramble: 2–6s total think
+  }
+  if (preMovePly < 16) {
+    return 2 + Math.random() * 5; // Opening (moves 1–8): 2–7s total think
+  }
+  if (preMovePly < 56) {
+    return 18 + Math.random() * 20; // Middlegame (moves 9–28): 18–38s total think
+  }
+  return 12 + Math.random() * 14; // Late game >= 2:00: 12–26s total think
+}
+
+function computeRichardVisualDelayMs(richardClockSec: number): number {
+  if (richardClockSec < RICHARD_LOW_CLOCK_SEC) {
+    return 300 + Math.floor(Math.random() * 300); // ~0.3–0.6s blitzing feel
+  }
+  return 700 + Math.floor(Math.random() * 700); // ~0.7–1.4s snappy normal
+}
+
+function getBaseSan(san: string): string {
+  return san.replace(/[+#!?]+$/g, '');
+}
+
+function DigitalClockBadge({
+  seconds,
+  delayRemaining,
+  isActive,
+  showDelay,
+  compact = false,
+  testId,
+}: {
+  seconds: number;
+  delayRemaining: number;
+  isActive: boolean;
+  showDelay: boolean;
+  compact?: boolean;
+  testId?: string;
+}) {
+  const isCritical = seconds < RICHARD_CRITICAL_CLOCK_SEC;
+  const isLow = !isCritical && seconds < RICHARD_LOW_CLOCK_SEC;
+
+  const toneClasses = isCritical
+    ? isActive
+      ? 'bg-[#3C1B19] border-[#E56C5C]/85 text-[#FFD7D1]'
+      : 'bg-[#2B1716] border-[#E56C5C]/45 text-[#E8ABA3]'
+    : isLow
+      ? isActive
+        ? 'bg-[#3A2B16] border-[#E6B85C]/80 text-[#FCE5AA]'
+        : 'bg-[#292014] border-[#E6B85C]/42 text-[#DFC07D]'
+      : isActive
+        ? 'bg-[#1E2A33] border-[#6E9CE8]/60 text-[#F4F7FA]'
+        : 'bg-[#141B21] border-white/12 text-[#9EB0BE]';
+
+  const delayPillClasses = isCritical
+    ? 'text-[#FFB5AA]'
+    : isLow
+      ? 'text-[#F6D585]'
+      : 'text-[#8FE6DA]';
+
+  const delayLabel =
+    showDelay && delayRemaining > 0
+      ? `d ${Math.max(1, Math.min(3, Math.ceil(delayRemaining)))}s`
+      : 'd 3s';
+
+  return (
+    <div
+      data-testid={testId}
+      aria-label={`Clock ${formatClockDisplay(seconds)}${
+        showDelay && delayRemaining > 0
+          ? `, ${Math.max(1, Math.ceil(delayRemaining))} second delay`
+          : ''
+      }`}
+      className={`shrink-0 inline-flex items-center justify-end gap-1 rounded-lg border font-mono-num tabular-nums leading-none transition-colors ${
+        compact ? 'px-1 py-0.5 text-[10px]' : 'px-1.5 py-1 text-[11.5px]'
+      } ${toneClasses}`}>
+      <span
+        aria-hidden={!showDelay || delayRemaining <= 0}
+        className={`inline-block text-center rounded bg-black/30 py-0.5 text-[8.5px] font-bold tracking-tight whitespace-nowrap transition-opacity ${
+          compact ? 'w-[28px]' : 'w-[32px]'
+        } ${
+          showDelay && delayRemaining > 0
+            ? `opacity-100 ${delayPillClasses}`
+            : 'opacity-0'
+        }`}>
+        {delayLabel}
+      </span>
+      <span
+        className={`inline-block text-right font-bold tracking-tight whitespace-nowrap ${
+          compact ? 'w-[42px]' : 'w-[48px]'
+        }`}>
+        {formatClockDisplay(seconds)}
+      </span>
+    </div>
+  );
+}
 
 function DownloadIcon({size = 14, className = ''}: {size?: number; className?: string}) {
   return (
@@ -396,12 +536,40 @@ function getGameOverHeading(
   playerColor: Color,
   botName: string,
 ): {title: string; badge: string; outcome: 'win' | 'draw' | 'loss'} {
+  if (info.reason === 'timeout') {
+    if (info.winner === null) {
+      return {
+        title: 'Draw · Timeout vs. Insufficient Material',
+        badge: '½–½ Draw',
+        outcome: 'draw',
+      };
+    }
+    const playerWon = info.winner === playerColor;
+    return playerWon
+      ? {
+          title: 'Victory!',
+          badge: 'Win on time!',
+          outcome: 'win',
+        }
+      : {
+          title: 'Out of time',
+          badge: 'Time forfeit',
+          outcome: 'loss',
+        };
+  }
   if (info.reason === 'resignation') {
-    return {
-      title: 'Resigned',
-      badge: 'Match Over',
-      outcome: 'loss',
-    };
+    const playerWon = info.winner === playerColor;
+    return playerWon
+      ? {
+          title: 'Victory!',
+          badge: `${botName} Resigned`,
+          outcome: 'win',
+        }
+      : {
+          title: 'Resigned',
+          badge: 'Match Over',
+          outcome: 'loss',
+        };
   }
   if (info.reason === 'checkmate') {
     const won = info.winner === playerColor;
@@ -470,6 +638,7 @@ export default function BotMatchView({
 }: BotMatchViewProps) {
   const botProfile = useMemo(() => getBotProfile(botId), [botId]);
   const isTony = botId === 'strongest';
+  const isRichard = botId === 'richard';
   const botDummyLesson = useMemo(
     () =>
       makeBotDummyLesson(
@@ -531,6 +700,22 @@ export default function BotMatchView({
     visible: boolean;
   } | null>(null);
   const [matchEndQuip, setMatchEndQuip] = useState<string | null>(null);
+  const [diegoPendingNudge, setDiegoPendingNudge] = useState<{
+    ply: number;
+    text: string;
+  } | null>(null);
+  const [diegoResumeSeq, setDiegoResumeSeq] = useState(0);
+  const [richardInTimeScramble, setRichardInTimeScramble] = useState(false);
+  const [clockDisplay, setClockDisplay] = useState<{
+    playerClock: number;
+    botClock: number;
+    delayRemaining: number;
+  }>({
+    playerClock: RICHARD_INITIAL_CLOCK_SEC,
+    botClock: RICHARD_INITIAL_CLOCK_SEC,
+    delayRemaining: RICHARD_DELAY_SEC,
+  });
+
   const lastTipRef = useRef<string | undefined>(undefined);
   const copyFeedbackTimerRef = useRef<number | null>(null);
   const downloadFeedbackTimerRef = useRef<number | null>(null);
@@ -541,6 +726,54 @@ export default function BotMatchView({
   const initialStartQuipFiredRef = useRef(false);
   const botQuipsEnabledRef = useRef<boolean>(botQuipsEnabled);
   botQuipsEnabledRef.current = botQuipsEnabled;
+
+  // Diego "Blunder Nudge" refs
+  const diegoPendingNudgeRef = useRef(diegoPendingNudge);
+  diegoPendingNudgeRef.current = diegoPendingNudge;
+  const lastNudgePlyRef = useRef<number>(-1);
+  const diegoNudgeCooldownUntilPlyRef = useRef<number>(0);
+  const diegoNudgeCooldownSetAtPlyRef = useRef<number | null>(null);
+  const diegoPlayOnApprovedPlyRef = useRef<number>(-1);
+  const diegoNudgeCheckedPlyRef = useRef<number>(-1);
+
+  // Per-match personality quirks, draw offer & easter-egg tracking refs
+  const richardEndgameDrawOfferedRef = useRef<boolean>(false);
+  const richardEndgameDrawDeclinedRef = useRef<boolean>(false);
+  const richardSidelineEggFiredRef = useRef<boolean>(false);
+  const richardLongEndgameEggFiredRef = useRef<boolean>(false);
+  const tonySwindleCountRef = useRef<number>(0);
+  const tonyH4EggFiredRef = useRef<boolean>(false);
+  const diegoMorraEggFiredRef = useRef<boolean>(false);
+  const diegoMiddlegameEggFiredRef = useRef<boolean>(false);
+  const lloydBirdEggFiredRef = useRef<boolean>(false);
+  const lloydDutchEggFiredRef = useRef<boolean>(false);
+  const lloydThreePawnsEggFiredRef = useRef<boolean>(false);
+  const lloydKingsGambitEggFiredRef = useRef<boolean>(false);
+  const lloydMuzioEggFiredRef = useRef<boolean>(false);
+  const lloydBdgRasaEggFiredRef = useRef<boolean>(false);
+
+  // Richard (1950) ONLY: clock-based time scramble & simple delay clock refs
+  const richardTimeScrambleFiredRef = useRef<boolean>(false);
+  const richardClockRef = useRef<{
+    playerClock: number;
+    botClock: number;
+    delayRemaining: number;
+    delayOwner: Color | null;
+    lastTickMs: number | null;
+  }>({
+    playerClock: RICHARD_INITIAL_CLOCK_SEC,
+    botClock: RICHARD_INITIAL_CLOCK_SEC,
+    delayRemaining: RICHARD_DELAY_SEC,
+    delayOwner: null,
+    lastTickMs: null,
+  });
+  const clockSnapshotsRef = useRef<RichardClockSnapshot[]>([
+    {
+      ply: 0,
+      playerClock: RICHARD_INITIAL_CLOCK_SEC,
+      botClock: RICHARD_INITIAL_CLOCK_SEC,
+    },
+  ]);
 
   const botTimerRef = useRef<number | null>(null);
   const searchGenRef = useRef(0);
@@ -566,7 +799,8 @@ export default function BotMatchView({
   const pendingBotDrawOfferRef = useRef<boolean>(pendingBotDrawOffer);
   pendingBotDrawOfferRef.current = pendingBotDrawOffer;
   const isBlockingRef = useRef<boolean>(false);
-  isBlockingRef.current = isBlockingOverlayOpen || pendingPromo !== null;
+  isBlockingRef.current =
+    isBlockingOverlayOpen || showMobilePgnDrawer || pendingPromo !== null;
 
   const cosmeticsRef = useRef({pieceSet, boardPalette, backdropId});
   cosmeticsRef.current = {pieceSet, boardPalette, backdropId};
@@ -681,18 +915,19 @@ export default function BotMatchView({
   }, [clearQuipTimer]);
 
   const triggerBotQuip = useCallback(
-    (event: BotQuipEvent, options?: {ply?: number}) => {
+    (
+      event: BotQuipEvent,
+      options?: {ply?: number; forcedLine?: string},
+    ): boolean => {
       const currentBotId = botIdRef.current;
       const enabled = botQuipsEnabledRef.current;
 
       if (event === 'undoBlocked') {
-        if (currentBotId !== 'strongest') return;
-        const line = pickBotQuip(
-          currentBotId,
-          'undoBlocked',
-          lastQuipLineRef.current,
-        );
-        if (!line) return;
+        if (currentBotId !== 'strongest') return false;
+        const line =
+          options?.forcedLine ??
+          pickBotQuip(currentBotId, 'undoBlocked', lastQuipLineRef.current);
+        if (!line) return false;
         lastQuipLineRef.current = line;
         clearQuipTimer();
         setActiveQuip({text: line, tone: 'blocked', visible: true});
@@ -702,21 +937,30 @@ export default function BotMatchView({
             prev && prev.tone === 'blocked' ? {...prev, visible: false} : prev,
           );
         }, 4500);
-        return;
+        return true;
       }
 
-      if (event === 'botWin' || event === 'playerWin' || event === 'draw') {
-        const line = pickBotQuip(currentBotId, event, lastQuipLineRef.current);
-        if (!line) return;
+      if (
+        event === 'botWin' ||
+        event === 'playerWin' ||
+        event === 'draw' ||
+        event === 'resignMate' ||
+        event === 'flagWin' ||
+        event === 'flagLoss'
+      ) {
+        const line =
+          options?.forcedLine ??
+          pickBotQuip(currentBotId, event, lastQuipLineRef.current);
+        if (!line) return false;
         lastQuipLineRef.current = line;
         clearQuipTimer();
         if (enabled) {
           setMatchEndQuip(line);
           setActiveQuip({text: line, tone: 'end', visible: true});
-        } else {
-          setMatchEndQuip(null);
+          return true;
         }
-        return;
+        setMatchEndQuip(null);
+        return false;
       }
 
       if (event === 'matchStart') {
@@ -725,14 +969,12 @@ export default function BotMatchView({
         setMatchEndQuip(null);
         if (!enabled) {
           setActiveQuip(null);
-          return;
+          return false;
         }
-        const line = pickBotQuip(
-          currentBotId,
-          'matchStart',
-          lastQuipLineRef.current,
-        );
-        if (!line) return;
+        const line =
+          options?.forcedLine ??
+          pickBotQuip(currentBotId, 'matchStart', lastQuipLineRef.current);
+        if (!line) return false;
         lastQuipLineRef.current = line;
         setActiveQuip({text: line, tone: 'normal', visible: true});
         quipFadeTimerRef.current = window.setTimeout(() => {
@@ -741,15 +983,73 @@ export default function BotMatchView({
             prev && prev.tone === 'normal' ? {...prev, visible: false} : prev,
           );
         }, 5500);
-        return;
+        return true;
       }
 
-      // Mid-game events: botCapture, playerBigCapture, botCheck
-      if (!enabled) return;
+      // Priority table-mechanic & signature easter-egg overrides (always bypass 4-ply mid-game cooldown!)
+      if (
+        event === 'blunderNudge' ||
+        event === 'playOn' ||
+        event === 'timeTrouble' ||
+        event === 'endgameDrawOffer' ||
+        event === 'endgameDrawDeclined' ||
+        event === 'easterEggSideline' ||
+        event === 'easterEggLongEndgame' ||
+        event === 'easterEggFlankPawn' ||
+        event === 'easterEggSmithMorra' ||
+        event === 'easterEggMiddlegameCalc' ||
+        event === 'easterEggLloydBird' ||
+        event === 'easterEggLloydDutch' ||
+        event === 'easterEggLloydThreePawns' ||
+        event === 'easterEggLloydKingsGambit' ||
+        event === 'easterEggLloydMuzio' ||
+        event === 'easterEggLloydBdgRasa'
+      ) {
+        if (!enabled) return false;
+        const line =
+          options?.forcedLine ??
+          pickBotQuip(currentBotId, event, lastQuipLineRef.current);
+        if (!line) return false;
+        lastQuipLineRef.current = line;
+        if (
+          event === 'endgameDrawOffer' ||
+          event === 'endgameDrawDeclined' ||
+          event === 'easterEggSideline' ||
+          event === 'easterEggLongEndgame' ||
+          event === 'easterEggFlankPawn' ||
+          event === 'easterEggSmithMorra' ||
+          event === 'easterEggMiddlegameCalc' ||
+          event === 'easterEggLloydBird' ||
+          event === 'easterEggLloydDutch' ||
+          event === 'easterEggLloydThreePawns' ||
+          event === 'easterEggLloydKingsGambit' ||
+          event === 'easterEggLloydMuzio' ||
+          event === 'easterEggLloydBdgRasa'
+        ) {
+          lastQuipPlyRef.current =
+            options?.ply ?? chessStateRef.current.history.length;
+        }
+        clearQuipTimer();
+        setActiveQuip({text: line, tone: 'normal', visible: true});
+        if (event !== 'blunderNudge') {
+          quipFadeTimerRef.current = window.setTimeout(() => {
+            quipFadeTimerRef.current = null;
+            setActiveQuip((prev) =>
+              prev && prev.tone === 'normal' ? {...prev, visible: false} : prev,
+            );
+          }, 5500);
+        }
+        return true;
+      }
+
+      // Mid-game events: botCapture, playerBigCapture, botCheck, botDownMaterial
+      if (!enabled) return false;
       const ply = options?.ply ?? chessStateRef.current.history.length;
-      if (ply - lastQuipPlyRef.current < 4) return;
-      const line = pickBotQuip(currentBotId, event, lastQuipLineRef.current);
-      if (!line) return;
+      if (ply - lastQuipPlyRef.current < 4) return false;
+      const line =
+        options?.forcedLine ??
+        pickBotQuip(currentBotId, event, lastQuipLineRef.current);
+      if (!line) return false;
       lastQuipPlyRef.current = ply;
       lastQuipLineRef.current = line;
       clearQuipTimer();
@@ -760,9 +1060,32 @@ export default function BotMatchView({
           prev && prev.tone === 'normal' ? {...prev, visible: false} : prev,
         );
       }, 5500);
+      return true;
     },
     [clearQuipTimer],
   );
+
+  const resetPersonalityRefs = useCallback(() => {
+    richardEndgameDrawOfferedRef.current = false;
+    richardEndgameDrawDeclinedRef.current = false;
+    richardSidelineEggFiredRef.current = false;
+    richardLongEndgameEggFiredRef.current = false;
+    tonySwindleCountRef.current = 0;
+    tonyH4EggFiredRef.current = false;
+    diegoMorraEggFiredRef.current = false;
+    diegoMiddlegameEggFiredRef.current = false;
+    lloydBirdEggFiredRef.current = false;
+    lloydDutchEggFiredRef.current = false;
+    lloydThreePawnsEggFiredRef.current = false;
+    lloydKingsGambitEggFiredRef.current = false;
+    lloydMuzioEggFiredRef.current = false;
+    lloydBdgRasaEggFiredRef.current = false;
+  }, []);
+
+  // Ensure per-match personality flags also reset cleanly if botId switches without remounting
+  useEffect(() => {
+    resetPersonalityRefs();
+  }, [botId, resetPersonalityRefs]);
 
   // Fire initial matchStart quip once when Bot Match mounts
   useEffect(() => {
@@ -814,12 +1137,26 @@ export default function BotMatchView({
     setPendingBotDrawOffer(false);
   }, []);
 
-  const declineBotDrawOffer = useCallback((atPly: number) => {
-    pendingBotDrawOfferRef.current = false;
-    setPendingBotDrawOffer(false);
-    botDrawCooldownUntilPlyRef.current = atPly + 24;
-    botDrawCooldownSetAtPlyRef.current = atPly;
+  const dismissDiegoNudge = useCallback(() => {
+    if (diegoPendingNudgeRef.current !== null) {
+      diegoPendingNudgeRef.current = null;
+      setDiegoPendingNudge(null);
+    }
   }, []);
+
+  const declineBotDrawOffer = useCallback(
+    (atPly: number) => {
+      pendingBotDrawOfferRef.current = false;
+      setPendingBotDrawOffer(false);
+      botDrawCooldownUntilPlyRef.current = atPly + 24;
+      botDrawCooldownSetAtPlyRef.current = atPly;
+      if (botIdRef.current === 'richard') {
+        richardEndgameDrawDeclinedRef.current = true;
+        triggerBotQuip('endgameDrawDeclined', {ply: atPly});
+      }
+    },
+    [triggerBotQuip],
+  );
 
   const resetDrawTracking = useCallback(
     (freshState: ChessGameState, nextPlayerColor: Color) => {
@@ -937,9 +1274,10 @@ export default function BotMatchView({
   );
 
   const finishMatch = useCallback(
-    (info: GameOverInfo) => {
+    (info: GameOverInfo, options?: {endQuipEvent?: BotQuipEvent}) => {
       cancelBotTimer();
       dismissBotDrawOffer();
+      dismissDiegoNudge();
       clearDrawDeclineToast();
       setPendingPromo(null);
       setShowResignConfirm(false);
@@ -947,6 +1285,7 @@ export default function BotMatchView({
       setShowPgnPreview(false);
       setShowMobilePgnDrawer(false);
       setShowMobilePgnPreview(false);
+      richardClockRef.current.lastTickMs = null;
       setGameOver(info);
 
       if (!resultRecordedRef.current) {
@@ -964,13 +1303,13 @@ export default function BotMatchView({
         lastTipRef.current = tip;
         setMatchTip(tip);
         if (meta.outcome === 'win') {
-          triggerBotQuip('playerWin');
+          triggerBotQuip(options?.endQuipEvent ?? 'playerWin');
           gameAudio.playVictoryFanfare();
         } else if (meta.outcome === 'loss') {
-          triggerBotQuip('botWin');
+          triggerBotQuip(options?.endQuipEvent ?? 'botWin');
           gameAudio.playDefeatMotif();
         } else {
-          triggerBotQuip('draw');
+          triggerBotQuip(options?.endQuipEvent ?? 'draw');
           gameAudio.playConfirmSelect();
         }
       }
@@ -982,11 +1321,152 @@ export default function BotMatchView({
       cancelBotTimer,
       clearDrawDeclineToast,
       dismissBotDrawOffer,
+      dismissDiegoNudge,
       matchCounter,
       onRecordResult,
       triggerBotQuip,
     ],
   );
+
+  const syncClockDisplay = useCallback(() => {
+    const c = richardClockRef.current;
+    setClockDisplay({
+      playerClock: c.playerClock,
+      botClock: c.botClock,
+      delayRemaining: c.delayRemaining,
+    });
+  }, []);
+
+  const recordClockSnapshot = useCallback((ply: number) => {
+    const c = richardClockRef.current;
+    const snap: RichardClockSnapshot = {
+      ply,
+      playerClock: clampClockSec(c.playerClock),
+      botClock: clampClockSec(c.botClock),
+    };
+    const list = clockSnapshotsRef.current;
+    if (list.length > 0 && list[list.length - 1].ply === ply) {
+      list[list.length - 1] = snap;
+    } else if (list.length > 0 && list[list.length - 1].ply > ply) {
+      clockSnapshotsRef.current = list.filter((s) => s.ply < ply).concat(snap);
+    } else {
+      list.push(snap);
+    }
+  }, []);
+
+  const handleTimeForfeit = useCallback(
+    (flaggedColor: Color) => {
+      if (gameOverRef.current || botIdRef.current !== 'richard') return;
+      cancelBotTimer();
+      simRef.current.moveAnim = null;
+      simRef.current.pendingAfterMove = null;
+      const stateNow = chessStateRef.current;
+      const opponentColor = opposite(flaggedColor);
+      const insufficient =
+        !hasSufficientMatingMaterial(stateNow, opponentColor) ||
+        isInsufficientMaterial(stateNow.board);
+      if (insufficient) {
+        finishMatch(
+          {reason: 'timeout', winner: null},
+          {endQuipEvent: 'draw'},
+        );
+      } else {
+        const richardFlagged = flaggedColor === opposite(playerColorRef.current);
+        finishMatch(
+          {reason: 'timeout', winner: opponentColor},
+          {endQuipEvent: richardFlagged ? 'flagLoss' : 'flagWin'},
+        );
+      }
+    },
+    [cancelBotTimer, finishMatch],
+  );
+
+  // Richard-only 100ms simple-delay ticking loop for the Player's clock
+  // (Auto-pauses on blocking modals/drawers, promotions, tab hidden, or game over.)
+  useEffect(() => {
+    if (
+      !isRichard ||
+      Boolean(gameOver) ||
+      isBlockingOverlayOpen ||
+      showMobilePgnDrawer ||
+      Boolean(pendingPromo) ||
+      !isPageVisible
+    ) {
+      richardClockRef.current.lastTickMs = null;
+      return;
+    }
+
+    const nowMs = () =>
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+
+    richardClockRef.current.lastTickMs = nowMs();
+
+    const intervalId = window.setInterval(() => {
+      if (
+        gameOverRef.current ||
+        isBlockingRef.current ||
+        botIdRef.current !== 'richard'
+      ) {
+        richardClockRef.current.lastTickMs = null;
+        return;
+      }
+
+      const now = nowMs();
+      const c = richardClockRef.current;
+      const prev = c.lastTickMs ?? now;
+      c.lastTickMs = now;
+
+      const curTurn = chessStateRef.current.turn;
+      const pColor = playerColorRef.current;
+
+      // Only tick the Player's real-time clock on the Player's turn (once move anim finishes).
+      // Richard's clock uses realistic simulated think-burn after selecting each move!
+      if (curTurn !== pColor || simRef.current.moveAnim) {
+        return;
+      }
+
+      if (c.delayOwner !== pColor) {
+        c.delayOwner = pColor;
+        c.delayRemaining = RICHARD_DELAY_SEC;
+      }
+
+      const dt = Math.min(0.25, Math.max(0, (now - prev) / 1000));
+      if (dt <= 0) return;
+
+      if (c.delayRemaining > 0) {
+        const consumed = Math.min(c.delayRemaining, dt);
+        c.delayRemaining = Math.max(0, c.delayRemaining - consumed);
+        const overflow = dt - consumed;
+        if (overflow > 0) {
+          c.playerClock = Math.max(0, c.playerClock - overflow);
+        }
+      } else {
+        c.playerClock = Math.max(0, c.playerClock - dt);
+      }
+
+      syncClockDisplay();
+
+      if (c.playerClock <= 0) {
+        handleTimeForfeit(pColor);
+      }
+    }, 100);
+
+    return () => {
+      window.clearInterval(intervalId);
+      richardClockRef.current.lastTickMs = null;
+    };
+  }, [
+    isRichard,
+    gameOver,
+    isBlockingOverlayOpen,
+    showMobilePgnDrawer,
+    pendingPromo,
+    isPageVisible,
+    handleTimeForfeit,
+    syncClockDisplay,
+  ]);
 
   const commitAnimatedMove = useCallback(
     (
@@ -1136,22 +1616,287 @@ export default function BotMatchView({
           return;
         }
 
-        // Trigger lightweight event-based bot personality quips (4-ply cooldown)
-        const isNonPawnCapture =
-          move.isCapture &&
-          Boolean(move.capturedType && move.capturedType !== 'pawn');
-        if (move.color === activeBotColor) {
-          if (move.isCheck) {
-            triggerBotQuip('botCheck', {ply: nextPly});
-          } else if (isNonPawnCapture) {
-            triggerBotQuip('botCapture', {ply: nextPly});
-          }
-        } else if (isNonPawnCapture) {
-          triggerBotQuip('playerBigCapture', {ply: nextPly});
+        // Richard-only simple delay clock turn handoff + Undo snapshot alignment
+        if (botIdRef.current === 'richard') {
+          const c = richardClockRef.current;
+          c.delayOwner = nextState.turn;
+          c.delayRemaining = RICHARD_DELAY_SEC;
+          c.lastTickMs =
+            typeof performance !== 'undefined' &&
+            typeof performance.now === 'function'
+              ? performance.now()
+              : Date.now();
+          recordClockSnapshot(nextPly);
+          syncClockDisplay();
         }
 
-        // Evaluate Bot-Initiated Draw Offer right after the bot finishes its move
+        // Evaluate bot-specific quirks, draw offers & signature easter eggs
+        const currentBotId = botIdRef.current;
+        const prevPly = prevState.history.length;
+        const moveBaseSan = getBaseSan(move.san);
+        const priorBaseHistory = prevState.history.map((h) => getBaseSan(h.san));
+        let priorityQuipFired = false;
+
+        // 1. Richard (1950): Polite Endgame Draw Offer (STRICTLY once per match)
         if (
+          currentBotId === 'richard' &&
+          move.color === activeBotColor &&
+          nextState.turn === playerColorRef.current &&
+          nextPly >= 70 &&
+          !richardEndgameDrawOfferedRef.current &&
+          !richardEndgameDrawDeclinedRef.current &&
+          !pendingBotDrawOfferRef.current &&
+          quietPlies >= 10
+        ) {
+          const lastTenEvals = evalHistoryRef.current.slice(-10);
+          const evalNearEqual =
+            lastTenEvals.length === 10 &&
+            lastTenEvals.every((val) => Math.abs(val) <= 40);
+          if (evalNearEqual) {
+            pendingBotDrawOfferRef.current = true;
+            setPendingBotDrawOffer(true);
+            richardEndgameDrawOfferedRef.current = true;
+            botOfferedInQuietStreakRef.current = true;
+            botOfferedAtPlyRef.current = nextPly;
+            triggerBotQuip('endgameDrawOffer', {ply: nextPly});
+            priorityQuipFired = true;
+            if (!move.isCheck) {
+              gameAudio.playConfirmSelect();
+            }
+          }
+        }
+
+        // 2. Signature once-per-match Easter Eggs (bypass 4-ply cooldown)
+        if (!priorityQuipFired && move.color === activeBotColor) {
+          if (currentBotId === 'richard') {
+            // Sideline Easter Egg: Qd3 in Sicilian (ply <= 10) OR a4 in Grand Prix (ply <= 12)
+            if (!richardSidelineEggFiredRef.current) {
+              const e4Idx = priorBaseHistory.findIndex(
+                (s, i) => i % 2 === 0 && s === 'e4',
+              );
+              const blackPlayedC5AfterE4 =
+                e4Idx !== -1 &&
+                priorBaseHistory.some(
+                  (s, i) => i > e4Idx && i % 2 === 1 && s === 'c5',
+                );
+              const isSicilianQd3 =
+                nextPly <= 10 && moveBaseSan === 'Qd3' && blackPlayedC5AfterE4;
+
+              const whiteMoves = priorBaseHistory.filter((_, i) => i % 2 === 0);
+              const blackMoves = priorBaseHistory.filter((_, i) => i % 2 === 1);
+              const isGrandPrixA4 =
+                nextPly <= 12 &&
+                moveBaseSan === 'a4' &&
+                whiteMoves.includes('e4') &&
+                blackMoves.includes('c5') &&
+                whiteMoves.includes('Nc3') &&
+                whiteMoves.includes('f4');
+
+              if (isSicilianQd3 || isGrandPrixA4) {
+                richardSidelineEggFiredRef.current = true;
+                triggerBotQuip('easterEggSideline', {ply: nextPly});
+                priorityQuipFired = true;
+              }
+            }
+
+            // Long Endgame Easter Egg: entering ply 70 (works whether Richard is White or Black)
+            if (
+              !priorityQuipFired &&
+              !richardLongEndgameEggFiredRef.current &&
+              !richardEndgameDrawOfferedRef.current &&
+              (prevPly === 70 || nextPly === 70)
+            ) {
+              richardLongEndgameEggFiredRef.current = true;
+              triggerBotQuip('easterEggLongEndgame', {ply: nextPly});
+              priorityQuipFired = true;
+            }
+          } else if (currentBotId === 'strongest') {
+            // Tony Flank-Pawn Swagger Easter Egg: h4 pawn push before move 15 (ply < 30)
+            if (
+              !tonyH4EggFiredRef.current &&
+              nextPly < 30 &&
+              move.pieceType === 'pawn' &&
+              !move.isCapture &&
+              moveBaseSan === 'h4'
+            ) {
+              tonyH4EggFiredRef.current = true;
+              triggerBotQuip('easterEggFlankPawn', {ply: nextPly});
+              priorityQuipFired = true;
+            }
+          } else if (currentBotId === 'diego') {
+            // Diego Smith-Morra Gambit Easter Egg: exact 1. e4 c5 2. d4 cxd4 3. c3
+            const isSmithMorra =
+              !diegoMorraEggFiredRef.current &&
+              priorBaseHistory.length === 4 &&
+              priorBaseHistory[0] === 'e4' &&
+              priorBaseHistory[1] === 'c5' &&
+              priorBaseHistory[2] === 'd4' &&
+              priorBaseHistory[3] === 'cxd4' &&
+              moveBaseSan === 'c3';
+
+            if (isSmithMorra) {
+              diegoMorraEggFiredRef.current = true;
+              triggerBotQuip('easterEggSmithMorra', {ply: nextPly});
+              priorityQuipFired = true;
+            } else if (
+              !diegoMiddlegameEggFiredRef.current &&
+              nextPly >= 20 &&
+              nextPly <= 30 &&
+              !move.isCapture
+            ) {
+              diegoMiddlegameEggFiredRef.current = true;
+              triggerBotQuip('easterEggMiddlegameCalc', {ply: nextPly});
+              priorityQuipFired = true;
+            }
+          } else if (currentBotId === 'lloyd') {
+            // Lloyd Bird Opening Easter Egg: post-move ply === 1, White plays 1. f4
+            if (
+              !lloydBirdEggFiredRef.current &&
+              nextPly === 1 &&
+              move.color === 'white' &&
+              moveBaseSan === 'f4'
+            ) {
+              lloydBirdEggFiredRef.current = true;
+              triggerBotQuip('easterEggLloydBird', {ply: nextPly});
+              priorityQuipFired = true;
+            } else if (
+              // Lloyd Classical Dutch Easter Egg: post-move ply === 2, Black plays 1... f5 vs non-1. e4
+              !lloydDutchEggFiredRef.current &&
+              nextPly === 2 &&
+              move.color === 'black' &&
+              moveBaseSan === 'f5' &&
+              priorBaseHistory[0] !== 'e4'
+            ) {
+              lloydDutchEggFiredRef.current = true;
+              triggerBotQuip('easterEggLloydDutch', {ply: nextPly});
+              priorityQuipFired = true;
+            } else if (!lloydThreePawnsEggFiredRef.current && nextPly <= 8) {
+              // Lloyd Three Pawns Attack Easter Egg: pawns on f4, e4, and d4 simultaneously at post-move ply <= 8
+              const pd4 = nextState.board[4][3];
+              const pe4 = nextState.board[4][4];
+              const pf4 = nextState.board[4][5];
+              if (
+                pd4 &&
+                pd4.color === activeBotColor &&
+                pd4.type === 'pawn' &&
+                pe4 &&
+                pe4.color === activeBotColor &&
+                pe4.type === 'pawn' &&
+                pf4 &&
+                pf4.color === activeBotColor &&
+                pf4.type === 'pawn'
+              ) {
+                lloydThreePawnsEggFiredRef.current = true;
+                triggerBotQuip('easterEggLloydThreePawns', {ply: nextPly});
+                priorityQuipFired = true;
+              }
+            }
+            // Lloyd King's Gambit transposition vs. From's Gambit: 1. f4 e5 2. e4
+            if (
+              !priorityQuipFired &&
+              !lloydKingsGambitEggFiredRef.current &&
+              move.color === 'white' &&
+              moveBaseSan === 'e4' &&
+              priorBaseHistory.length === 2 &&
+              priorBaseHistory[0] === 'f4' &&
+              priorBaseHistory[1] === 'e5'
+            ) {
+              lloydKingsGambitEggFiredRef.current = true;
+              triggerBotQuip('easterEggLloydKingsGambit', {ply: nextPly});
+              priorityQuipFired = true;
+            }
+            // Lloyd Muzio Gambit castling: 1. f4 e5 2. e4 exf4 3. Bc4 g5 4. Nf3 g4 5. O-O
+            if (
+              !priorityQuipFired &&
+              !lloydMuzioEggFiredRef.current &&
+              move.color === 'white' &&
+              moveBaseSan === 'O-O' &&
+              priorBaseHistory.length === 8 &&
+              priorBaseHistory[0] === 'f4' &&
+              priorBaseHistory[1] === 'e5' &&
+              priorBaseHistory[2] === 'e4' &&
+              priorBaseHistory[3] === 'exf4' &&
+              priorBaseHistory[4] === 'Bc4' &&
+              priorBaseHistory[5] === 'g5' &&
+              priorBaseHistory[6] === 'Nf3' &&
+              priorBaseHistory[7] === 'g4'
+            ) {
+              lloydMuzioEggFiredRef.current = true;
+              triggerBotQuip('easterEggLloydMuzio', {ply: nextPly});
+              priorityQuipFired = true;
+            }
+            // Lloyd Blackmar-Diemer Fritz Attack 5. f3 OR Rasa-Studier Caro-Kann 4. f3
+            if (
+              !priorityQuipFired &&
+              !lloydBdgRasaEggFiredRef.current &&
+              move.color === 'white' &&
+              moveBaseSan === 'f3'
+            ) {
+              const isFritzAttack5f3 =
+                priorBaseHistory.length === 8 &&
+                priorBaseHistory[0] === 'e4' &&
+                priorBaseHistory[1] === 'd5' &&
+                priorBaseHistory[2] === 'd4' &&
+                priorBaseHistory[3] === 'dxe4' &&
+                priorBaseHistory[4] === 'Nc3' &&
+                priorBaseHistory[5] === 'Nf6' &&
+                priorBaseHistory[6] === 'Bc4';
+              const isRasaStudier4f3 =
+                priorBaseHistory.length === 6 &&
+                priorBaseHistory[0] === 'e4' &&
+                priorBaseHistory[1] === 'c6' &&
+                priorBaseHistory[2] === 'd4' &&
+                priorBaseHistory[3] === 'd5' &&
+                priorBaseHistory[4] === 'Nc3' &&
+                priorBaseHistory[5] === 'dxe4';
+
+              if (isFritzAttack5f3 || isRasaStudier4f3) {
+                lloydBdgRasaEggFiredRef.current = true;
+                triggerBotQuip('easterEggLloydBdgRasa', {ply: nextPly});
+                priorityQuipFired = true;
+              }
+            }
+          }
+        }
+
+        // 3. Trigger lightweight event-based bot personality quips (4-ply cooldown)
+        if (!priorityQuipFired) {
+          const isNonPawnCapture =
+            move.isCapture &&
+            Boolean(move.capturedType && move.capturedType !== 'pawn');
+          if (move.color === activeBotColor) {
+            let tonySwindleEligible = false;
+            if (
+              currentBotId === 'strongest' &&
+              tonySwindleCountRef.current < 2
+            ) {
+              const bal = computeMaterialBalance(nextState);
+              const botMat =
+                activeBotColor === 'white' ? bal.whitePoints : bal.blackPoints;
+              const playerMat =
+                playerColorRef.current === 'white'
+                  ? bal.whitePoints
+                  : bal.blackPoints;
+              tonySwindleEligible = playerMat - botMat >= 3;
+            }
+
+            if (tonySwindleEligible) {
+              if (triggerBotQuip('botDownMaterial', {ply: nextPly})) {
+                tonySwindleCountRef.current += 1;
+              }
+            } else if (move.isCheck) {
+              triggerBotQuip('botCheck', {ply: nextPly});
+            } else if (isNonPawnCapture) {
+              triggerBotQuip('botCapture', {ply: nextPly});
+            }
+          } else if (isNonPawnCapture) {
+            triggerBotQuip('playerBigCapture', {ply: nextPly});
+          }
+        }
+
+        // 4. Generic Bot-Initiated Draw Offer (skipped for Richard, who uses his once-per-match polite endgame offer)
+        if (
+          currentBotId !== 'richard' &&
           move.color === activeBotColor &&
           nextState.turn === playerColorRef.current &&
           (nextState.fullMoveNumber > 20 || nextPly >= 40) &&
@@ -1177,7 +1922,15 @@ export default function BotMatchView({
         }
       };
     },
-    [declineBotDrawOffer, finishMatch, spawnVfx, syncVisualsFromState, triggerBotQuip],
+    [
+      declineBotDrawOffer,
+      finishMatch,
+      recordClockSnapshot,
+      spawnVfx,
+      syncClockDisplay,
+      syncVisualsFromState,
+      triggerBotQuip,
+    ],
   );
 
   // Schedule bot move cleanly when it is the bot's turn so "Thinking..." paints immediately
@@ -1189,6 +1942,19 @@ export default function BotMatchView({
 
     const botTurnState = chessState;
     const activeBotId = botId;
+    const currentPly = botTurnState.history.length;
+
+    // Hold Diego's reply while waiting for player's Blunder Nudge decision!
+    if (
+      activeBotId === 'diego' &&
+      diegoPendingNudgeRef.current !== null &&
+      diegoPendingNudgeRef.current.ply === currentPly
+    ) {
+      setIsBotThinking(false);
+      setThinkingDepth(null);
+      return;
+    }
+
     const gen = ++searchGenRef.current;
     const isStale = () =>
       gen !== searchGenRef.current ||
@@ -1196,8 +1962,312 @@ export default function BotMatchView({
       chessStateRef.current !== botTurnState ||
       chessStateRef.current.turn === playerColorRef.current;
 
+    // --- DIEGO (1950): Non-blocking Blunder Nudge check before replying ---
+    const shouldCheckDiegoNudge =
+      activeBotId === 'diego' &&
+      currentPly >= 1 &&
+      diegoPlayOnApprovedPlyRef.current !== currentPly &&
+      diegoNudgeCheckedPlyRef.current !== currentPly &&
+      lastNudgePlyRef.current !== currentPly &&
+      currentPly >= diegoNudgeCooldownUntilPlyRef.current;
+
+    if (shouldCheckDiegoNudge) {
+      setIsBotThinking(true);
+      setThinkingDepth(null);
+      botTimerRef.current = window.setTimeout(() => {
+        botTimerRef.current = null;
+        if (isStale()) return;
+
+        // Rebuild position immediately before player's move
+        let preMoveState = createStandardGame();
+        for (let i = 0; i < currentPly - 1; i++) {
+          preMoveState = applyMove(preMoveState, botTurnState.history[i].move);
+        }
+        const preEval = evaluateForBlunderNudge(
+          preMoveState,
+          playerColorRef.current,
+          preMoveState.positionCounts,
+        );
+
+        botTimerRef.current = window.setTimeout(() => {
+          botTimerRef.current = null;
+          if (isStale()) return;
+
+          const postEval = evaluateForBlunderNudge(
+            botTurnState,
+            playerColorRef.current,
+            botTurnState.positionCounts,
+          );
+          diegoNudgeCheckedPlyRef.current = currentPly;
+
+          const droppedHard = postEval <= preEval - 250;
+          const notAlreadyLost = preEval > -600;
+          const eligible =
+            droppedHard &&
+            notAlreadyLost &&
+            lastNudgePlyRef.current !== currentPly &&
+            currentPly >= diegoNudgeCooldownUntilPlyRef.current;
+
+          if (eligible) {
+            lastNudgePlyRef.current = currentPly;
+            const nudgeLine =
+              pickBotQuip('diego', 'blunderNudge', lastQuipLineRef.current) ??
+              'Whoa, hold on—you sure about that one? Take it back if you want.';
+            diegoPendingNudgeRef.current = {ply: currentPly, text: nudgeLine};
+            setDiegoPendingNudge({ply: currentPly, text: nudgeLine});
+            setIsBotThinking(false);
+            setThinkingDepth(null);
+            triggerBotQuip('blunderNudge', {forcedLine: nudgeLine});
+            return;
+          }
+
+          // Re-run bot turn effect so Diego uses the existing Opening Book path (ply < 12) before falling back to search
+          setDiegoResumeSeq((n) => n + 1);
+        }, 0);
+      }, 24);
+
+      return () => {
+        if (gen === searchGenRef.current) {
+          searchGenRef.current += 1;
+        }
+        if (botTimerRef.current !== null) {
+          window.clearTimeout(botTimerRef.current);
+          botTimerRef.current = null;
+        }
+        setIsBotThinking(false);
+        setThinkingDepth(null);
+      };
+    }
+
+    // --- RICHARD (1950): Clock-driven 3-tier strength + simulated think burn + polite mate resign ---
+    if (activeBotId === 'richard') {
+      const richardClock = richardClockRef.current.botClock;
+      const inLightTrouble = isRichardTimeScramble(richardClock);
+      const inHeavyScramble = richardClock < RICHARD_CRITICAL_CLOCK_SEC;
+      setRichardInTimeScramble(inLightTrouble);
+      setIsBotThinking(true);
+      setThinkingDepth(null);
+
+      // Pause real-time player clock & show Richard's active 3s delay while he thinks
+      richardClockRef.current.delayOwner = opposite(playerColorRef.current);
+      richardClockRef.current.delayRemaining = RICHARD_DELAY_SEC;
+      syncClockDisplay();
+
+      const nowMs = () =>
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      const targetVisualDelayMs = computeRichardVisualDelayMs(richardClock);
+      const searchStartMs = nowMs();
+
+      botTimerRef.current = window.setTimeout(() => {
+        botTimerRef.current = null;
+        if (isStale()) return;
+
+        // Always check unstoppable mate-in-1 for opponent BEFORE playing a hopeless move (all 3 tiers)
+        if (isUnstoppableMateInOneForOpponent(botTurnState)) {
+          botTimerRef.current = window.setTimeout(() => {
+            botTimerRef.current = null;
+            if (isStale()) return;
+            finishMatch(
+              {reason: 'resignation', winner: playerColorRef.current},
+              {endQuipEvent: 'resignMate'},
+            );
+          }, 220);
+          return;
+        }
+
+        // Fire one-time timeTrouble line if clock is already below 2:00
+        if (inLightTrouble && !richardTimeScrambleFiredRef.current) {
+          richardTimeScrambleFiredRef.current = true;
+          lastQuipPlyRef.current = currentPly + 1;
+          triggerBotQuip('timeTrouble');
+        }
+
+        const applyBurnAndMove = (chosen: ChessMove | null, isBookMove = false) => {
+          if (isStale()) return;
+          setIsBotThinking(false);
+          setThinkingDepth(null);
+
+          if (!chosen) {
+            const over = detectGameOver(botTurnState);
+            if (over) finishMatch(over);
+            return;
+          }
+
+          // Opening book moves deduct only 0–1s (pure muscle memory); out-of-book uses strict 3.0s Simple Delay math
+          const curBotClock = richardClockRef.current.botClock;
+          const mainBurn = isBookMove
+            ? Math.random() < 0.5
+              ? 0
+              : 1
+            : Math.max(
+                0,
+                computeRichardSimulatedThinkSec(currentPly, curBotClock) -
+                  RICHARD_DELAY_SEC,
+              );
+          const nextBotClock = Math.max(0, curBotClock - mainBurn);
+          richardClockRef.current.botClock = nextBotClock;
+
+          const droppedLowNow = nextBotClock < RICHARD_LOW_CLOCK_SEC;
+          setRichardInTimeScramble(droppedLowNow);
+          if (droppedLowNow && !richardTimeScrambleFiredRef.current) {
+            richardTimeScrambleFiredRef.current = true;
+            lastQuipPlyRef.current = currentPly + 1;
+            triggerBotQuip('timeTrouble');
+          }
+
+          if (nextBotClock <= 0) {
+            richardClockRef.current.delayRemaining = 0;
+            syncClockDisplay();
+            handleTimeForfeit(opposite(playerColorRef.current));
+            return;
+          }
+
+          syncClockDisplay();
+          commitAnimatedMove(chosen);
+        };
+
+        // --- WEIGHTED OPENING BOOK (ply < 12; zero engine search on book hit) ---
+        if (currentPly < OPENING_BOOK_MAX_PLY) {
+          const bookMove = lookupOpeningBookMove(
+            activeBotId,
+            botTurnState,
+            currentPly,
+            simRef.current.allLegal,
+          );
+          if (bookMove) {
+            const targetBookDelayMs = 250 + Math.random() * 100; // "Instant Book" 250–350ms
+            const elapsedMs = nowMs() - searchStartMs;
+            const remainingBookWaitMs = Math.max(
+              0,
+              targetBookDelayMs - elapsedMs,
+            );
+            botTimerRef.current = window.setTimeout(() => {
+              botTimerRef.current = null;
+              applyBurnAndMove(bookMove, true);
+            }, remainingBookWaitMs);
+            return;
+          }
+        }
+
+        const searchOpts = inHeavyScramble
+          ? {
+              timeBudgetMs: 1400,
+              maxDepth: 6,
+              candidateWindowCp: 30,
+              onePlyShallowerChance: 0.08,
+              enableBlunderGuard: true,
+            }
+          : inLightTrouble
+            ? {
+                timeBudgetMs: 1400,
+                maxDepth: 6,
+                candidateWindowCp: 20,
+                onePlyShallowerChance: 0,
+                enableBlunderGuard: true,
+              }
+            : {
+                timeBudgetMs: 1400,
+                maxDepth: 6,
+                candidateWindowCp: 0,
+                onePlyShallowerChance: 0,
+                enableBlunderGuard: false,
+              };
+
+        void pickStrongestMoveAsync(botTurnState, botTurnState.positionCounts, {
+          isCancelled: isStale,
+          onDepthComplete: (depth) => {
+            if (!isStale()) {
+              setThinkingDepth(depth);
+            }
+          },
+          ...searchOpts,
+        }).then((chosen) => {
+          if (isStale()) return;
+          const elapsedMs = nowMs() - searchStartMs;
+          const remainingWaitMs = Math.max(0, targetVisualDelayMs - elapsedMs);
+
+          if (remainingWaitMs > 12) {
+            botTimerRef.current = window.setTimeout(() => {
+              botTimerRef.current = null;
+              applyBurnAndMove(chosen);
+            }, remainingWaitMs);
+          } else {
+            applyBurnAndMove(chosen);
+          }
+        });
+      }, inLightTrouble ? 20 : 35);
+
+      return () => {
+        if (gen === searchGenRef.current) {
+          searchGenRef.current += 1;
+        }
+        if (botTimerRef.current !== null) {
+          window.clearTimeout(botTimerRef.current);
+          botTimerRef.current = null;
+        }
+        setIsBotThinking(false);
+        setThinkingDepth(null);
+      };
+    }
+
+    // --- WEIGHTED OPENING BOOK (ply < 12; zero engine search on book hit) ---
+    if (currentPly < OPENING_BOOK_MAX_PLY) {
+      const moveSans =
+        activeBotId === 'lloyd'
+          ? botTurnState.history.map((h) => getBaseSan(h.san))
+          : undefined;
+      const bookMove = lookupOpeningBookMove(
+        activeBotId,
+        botTurnState,
+        currentPly,
+        simRef.current.allLegal,
+        moveSans,
+      );
+      if (bookMove) {
+        const bookDelayMs =
+          activeBotId === 'strongest'
+            ? 450 + Math.random() * 250 // Tony brisk table tempo: 450–700ms
+            : activeBotId === 'diego'
+              ? 500 + Math.random() * 200 // Diego opening book: 500–700ms
+              : activeBotId === 'lloyd'
+                ? 550 + Math.random() * 300 // Lloyd natural brisk tempo: 550–850ms
+                : 500 + Math.random() * 400;
+        setIsBotThinking(true);
+        setThinkingDepth(null);
+        botTimerRef.current = window.setTimeout(() => {
+          botTimerRef.current = null;
+          if (isStale()) {
+            if (gen === searchGenRef.current) {
+              setIsBotThinking(false);
+              setThinkingDepth(null);
+            }
+            return;
+          }
+          setIsBotThinking(false);
+          setThinkingDepth(null);
+          commitAnimatedMove(bookMove);
+        }, bookDelayMs);
+
+        return () => {
+          if (gen === searchGenRef.current) {
+            searchGenRef.current += 1;
+          }
+          if (botTimerRef.current !== null) {
+            window.clearTimeout(botTimerRef.current);
+            botTimerRef.current = null;
+          }
+          setIsBotThinking(false);
+          setThinkingDepth(null);
+        };
+      }
+    }
+
     const delayMs =
-      activeBotId === 'strongest'
+      activeBotId === 'strongest' ||
+      activeBotId === 'diego' ||
+      activeBotId === 'lloyd'
         ? 40
         : activeBotId === 'tournament_tactician'
           ? 140 + Math.floor(Math.random() * 80)
@@ -1209,6 +2279,12 @@ export default function BotMatchView({
     setIsBotThinking(true);
     setThinkingDepth(null);
 
+    const nowMs = () =>
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+    const moveCycleStartMs = nowMs();
+
     botTimerRef.current = window.setTimeout(() => {
       botTimerRef.current = null;
       if (isStale()) {
@@ -1219,7 +2295,18 @@ export default function BotMatchView({
         return;
       }
 
-      if (activeBotId === 'strongest') {
+      if (activeBotId === 'strongest' || activeBotId === 'diego') {
+        const prevRec =
+          botTurnState.history.length > 0
+            ? botTurnState.history[botTurnState.history.length - 1]
+            : null;
+        const respondingToCaptureOrCheck = Boolean(
+          prevRec && (prevRec.move.isCapture || prevRec.move.isCheck),
+        );
+        const tonyTargetDelayMs = 450 + Math.random() * 250; // 450–700ms
+
+        setIsBotThinking(true);
+        setThinkingDepth(null);
         void pickStrongestMoveAsync(botTurnState, botTurnState.positionCounts, {
           isCancelled: isStale,
           onDepthComplete: (depth) => {
@@ -1231,13 +2318,40 @@ export default function BotMatchView({
           maxDepth: 6,
         }).then((chosen) => {
           if (isStale()) return;
-          setIsBotThinking(false);
-          setThinkingDepth(null);
-          if (chosen) {
-            commitAnimatedMove(chosen);
+
+          const finishWithMove = () => {
+            if (isStale()) return;
+            setIsBotThinking(false);
+            setThinkingDepth(null);
+            if (chosen) {
+              commitAnimatedMove(chosen);
+            } else {
+              const over = detectGameOver(botTurnState);
+              if (over) finishMatch(over);
+            }
+          };
+
+          const elapsedMs = nowMs() - moveCycleStartMs;
+          let targetDelayMs = 0;
+          if (activeBotId === 'strongest') {
+            targetDelayMs = tonyTargetDelayMs;
+          } else if (
+            activeBotId === 'diego' &&
+            currentPly >= 10 &&
+            chosen &&
+            (chosen.isCapture || chosen.isCheck || respondingToCaptureOrCheck)
+          ) {
+            targetDelayMs = 1300 + Math.random() * 700; // 1300–2000ms deep think
+          }
+
+          const remainingWaitMs = Math.max(0, targetDelayMs - elapsedMs);
+          if (remainingWaitMs > 12) {
+            botTimerRef.current = window.setTimeout(() => {
+              botTimerRef.current = null;
+              finishWithMove();
+            }, remainingWaitMs);
           } else {
-            const over = detectGameOver(botTurnState);
-            if (over) finishMatch(over);
+            finishWithMove();
           }
         });
         return;
@@ -1249,14 +2363,33 @@ export default function BotMatchView({
         botTurnState.positionCounts,
       );
       if (isStale()) return;
-      setIsBotThinking(false);
-      setThinkingDepth(null);
-      if (chosen) {
-        commitAnimatedMove(chosen);
-      } else {
-        const over = detectGameOver(botTurnState);
-        if (over) finishMatch(over);
+
+      const finishSyncMove = () => {
+        if (isStale()) return;
+        setIsBotThinking(false);
+        setThinkingDepth(null);
+        if (chosen) {
+          commitAnimatedMove(chosen);
+        } else {
+          const over = detectGameOver(botTurnState);
+          if (over) finishMatch(over);
+        }
+      };
+
+      if (activeBotId === 'lloyd') {
+        const lloydTargetDelayMs = 550 + Math.random() * 300; // 550–850ms natural brisk pacing
+        const elapsedMs = nowMs() - moveCycleStartMs;
+        const remainingWaitMs = Math.max(0, lloydTargetDelayMs - elapsedMs);
+        if (remainingWaitMs > 12) {
+          botTimerRef.current = window.setTimeout(() => {
+            botTimerRef.current = null;
+            finishSyncMove();
+          }, remainingWaitMs);
+          return;
+        }
       }
+
+      finishSyncMove();
     }, delayMs);
 
     return () => {
@@ -1270,7 +2403,20 @@ export default function BotMatchView({
       setIsBotThinking(false);
       setThinkingDepth(null);
     };
-  }, [botId, chessState, playerColor, gameOver, pendingPromo, isBlockingOverlayOpen, commitAnimatedMove, finishMatch]);
+  }, [
+    botId,
+    chessState,
+    playerColor,
+    gameOver,
+    pendingPromo,
+    isBlockingOverlayOpen,
+    diegoResumeSeq,
+    commitAnimatedMove,
+    finishMatch,
+    handleTimeForfeit,
+    syncClockDisplay,
+    triggerBotQuip,
+  ]);
 
   // Also ensure Undo / Reset cleanly handles animation cancellation
   const startNewGame = useCallback(
@@ -1294,6 +2440,34 @@ export default function BotMatchView({
       setPgnDownloadSaved(false);
       setHintMessage(null);
       resetDrawTracking(fresh, nextColor);
+      resetPersonalityRefs();
+      dismissDiegoNudge();
+      lastNudgePlyRef.current = -1;
+      diegoNudgeCooldownUntilPlyRef.current = 0;
+      diegoNudgeCooldownSetAtPlyRef.current = null;
+      diegoPlayOnApprovedPlyRef.current = -1;
+      diegoNudgeCheckedPlyRef.current = -1;
+      richardTimeScrambleFiredRef.current = false;
+      setRichardInTimeScramble(false);
+      richardClockRef.current = {
+        playerClock: RICHARD_INITIAL_CLOCK_SEC,
+        botClock: RICHARD_INITIAL_CLOCK_SEC,
+        delayRemaining: RICHARD_DELAY_SEC,
+        delayOwner: null,
+        lastTickMs: null,
+      };
+      clockSnapshotsRef.current = [
+        {
+          ply: 0,
+          playerClock: RICHARD_INITIAL_CLOCK_SEC,
+          botClock: RICHARD_INITIAL_CLOCK_SEC,
+        },
+      ];
+      setClockDisplay({
+        playerClock: RICHARD_INITIAL_CLOCK_SEC,
+        botClock: RICHARD_INITIAL_CLOCK_SEC,
+        delayRemaining: RICHARD_DELAY_SEC,
+      });
       setMatchCounter((n) => n + 1);
 
       const sim = simRef.current;
@@ -1305,7 +2479,14 @@ export default function BotMatchView({
       syncVisualsFromState(fresh, false);
       triggerBotQuip('matchStart');
     },
-    [cancelBotTimer, resetDrawTracking, syncVisualsFromState, triggerBotQuip],
+    [
+      cancelBotTimer,
+      dismissDiegoNudge,
+      resetDrawTracking,
+      resetPersonalityRefs,
+      syncVisualsFromState,
+      triggerBotQuip,
+    ],
   );
 
   // Undo reverts a full move pair back to the player's turn (cancels any active bot thinking!)
@@ -1325,6 +2506,7 @@ export default function BotMatchView({
     setHintMessage(null);
     setShowResignConfirm(false);
     dismissBotDrawOffer();
+    dismissDiegoNudge();
     clearDrawDeclineToast();
 
     const cur = chessStateRef.current;
@@ -1383,11 +2565,155 @@ export default function BotMatchView({
       setPlayerDrawCooldownUntilPly(0);
     }
 
+    // Keep Diego blunder-nudge state consistent across Undo
+    diegoNudgeCheckedPlyRef.current = -1;
+    diegoPlayOnApprovedPlyRef.current = -1;
+    if (lastNudgePlyRef.current > keepCount) {
+      lastNudgePlyRef.current = -1;
+    }
+    if (
+      diegoNudgeCooldownSetAtPlyRef.current !== null &&
+      keepCount < diegoNudgeCooldownSetAtPlyRef.current
+    ) {
+      diegoNudgeCooldownUntilPlyRef.current = 0;
+      diegoNudgeCooldownSetAtPlyRef.current = null;
+    }
+
+    // Restore Richard clock snapshot aligned cleanly with rewound ply count (clamped to [0, 720])
+    if (botIdRef.current === 'richard') {
+      const snaps = clockSnapshotsRef.current;
+      let restored: RichardClockSnapshot = {
+        ply: 0,
+        playerClock: RICHARD_INITIAL_CLOCK_SEC,
+        botClock: RICHARD_INITIAL_CLOCK_SEC,
+      };
+      for (let i = snaps.length - 1; i >= 0; i--) {
+        if (snaps[i].ply <= keepCount) {
+          restored = snaps[i];
+          break;
+        }
+      }
+      clockSnapshotsRef.current = snaps.filter((s) => s.ply <= keepCount);
+      if (
+        clockSnapshotsRef.current.length === 0 ||
+        clockSnapshotsRef.current[clockSnapshotsRef.current.length - 1].ply !==
+          keepCount
+      ) {
+        clockSnapshotsRef.current.push({
+          ply: keepCount,
+          playerClock: clampClockSec(restored.playerClock),
+          botClock: clampClockSec(restored.botClock),
+        });
+      }
+      const nextPClock = clampClockSec(restored.playerClock);
+      const nextBClock = clampClockSec(restored.botClock);
+      richardClockRef.current = {
+        playerClock: nextPClock,
+        botClock: nextBClock,
+        delayRemaining: RICHARD_DELAY_SEC,
+        delayOwner: rebuilt.turn,
+        lastTickMs:
+          typeof performance !== 'undefined' &&
+          typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now(),
+      };
+      setClockDisplay({
+        playerClock: nextPClock,
+        botClock: nextBClock,
+        delayRemaining: RICHARD_DELAY_SEC,
+      });
+      const stillLow = isRichardTimeScramble(nextBClock);
+      setRichardInTimeScramble(stillLow);
+      if (!stillLow) {
+        richardTimeScrambleFiredRef.current = false;
+      }
+    }
+
     chessStateRef.current = rebuilt;
     setChessState(rebuilt);
     syncVisualsFromState(rebuilt, true);
     gameAudio.playConfirmSelect();
-  }, [cancelBotTimer, clearDrawDeclineToast, dismissBotDrawOffer, syncVisualsFromState, triggerBotQuip]);
+  }, [
+    cancelBotTimer,
+    clearDrawDeclineToast,
+    dismissBotDrawOffer,
+    dismissDiegoNudge,
+    syncVisualsFromState,
+    triggerBotQuip,
+  ]);
+
+  // Diego "Take it back": reverts ONLY the player's single half-move so they immediately choose again
+  const handleDiegoTakeItBack = useCallback(() => {
+    if (gameOverRef.current || !diegoPendingNudgeRef.current) return;
+    cancelBotTimer();
+    const cur = chessStateRef.current;
+    if (cur.history.length < 1) {
+      dismissDiegoNudge();
+      return;
+    }
+
+    const keepCount = cur.history.length - 1;
+    const activeBotColor = opposite(playerColorRef.current);
+    let rebuilt = createStandardGame();
+    const rebuiltEvals: number[] = [evaluatePosition(rebuilt, activeBotColor)];
+    for (let i = 0; i < keepCount; i++) {
+      rebuilt = applyMove(rebuilt, cur.history[i].move);
+      rebuiltEvals.push(evaluatePosition(rebuilt, activeBotColor));
+    }
+
+    evalHistoryRef.current = rebuiltEvals;
+    if (
+      rebuilt.halfMoveClock === 0 ||
+      (botOfferedAtPlyRef.current !== null &&
+        keepCount < botOfferedAtPlyRef.current)
+    ) {
+      botOfferedInQuietStreakRef.current = false;
+      botOfferedAtPlyRef.current = null;
+    }
+    if (
+      botDrawCooldownSetAtPlyRef.current !== null &&
+      keepCount < botDrawCooldownSetAtPlyRef.current
+    ) {
+      botDrawCooldownUntilPlyRef.current = 0;
+      botDrawCooldownSetAtPlyRef.current = null;
+    }
+    if (
+      playerDrawCooldownSetAtPlyRef.current !== null &&
+      keepCount < playerDrawCooldownSetAtPlyRef.current
+    ) {
+      playerDrawCooldownUntilPlyRef.current = 0;
+      playerDrawCooldownSetAtPlyRef.current = null;
+      setPlayerDrawCooldownUntilPly(0);
+    }
+
+    const sim = simRef.current;
+    sim.moveAnim = null;
+    sim.pendingAfterMove = null;
+    setPendingPromo(null);
+    setHintMessage(null);
+    dismissDiegoNudge();
+    diegoNudgeCheckedPlyRef.current = -1;
+    diegoPlayOnApprovedPlyRef.current = -1;
+
+    chessStateRef.current = rebuilt;
+    setChessState(rebuilt);
+    syncVisualsFromState(rebuilt, true);
+    gameAudio.playConfirmSelect();
+  }, [cancelBotTimer, dismissDiegoNudge, syncVisualsFromState]);
+
+  // Diego "Play on": dismisses nudge, starts 4-ply cooldown, and launches Diego's 1950 reply
+  const handleDiegoPlayOn = useCallback(() => {
+    const pending = diegoPendingNudgeRef.current;
+    if (gameOverRef.current || !pending) return;
+    gameAudio.playCrispClick();
+    diegoNudgeCooldownUntilPlyRef.current = pending.ply + 4;
+    diegoNudgeCooldownSetAtPlyRef.current = pending.ply;
+    diegoPlayOnApprovedPlyRef.current = pending.ply;
+    dismissDiegoNudge();
+    triggerBotQuip('playOn');
+    setDiegoResumeSeq((n) => n + 1);
+  }, [dismissDiegoNudge, triggerBotQuip]);
 
   const handleHint = useCallback(() => {
     if (
@@ -1496,6 +2822,7 @@ export default function BotMatchView({
   const handleOfferDraw = useCallback(() => {
     if (gameOverRef.current || isBotThinking || pendingPromo) return;
     setShowResignConfirm(false);
+    dismissDiegoNudge();
 
     // If bot already has a pending draw offer banner open, accept mutual draw immediately!
     if (pendingBotDrawOfferRef.current) {
@@ -1537,33 +2864,61 @@ export default function BotMatchView({
       showDrawDeclineToastMessage(botProfileRef.current.name);
       gameAudio.playCrispClick();
     }
-  }, [finishMatch, isBotThinking, pendingPromo, showDrawDeclineToastMessage]);
+  }, [
+    dismissDiegoNudge,
+    finishMatch,
+    isBotThinking,
+    pendingPromo,
+    showDrawDeclineToastMessage,
+  ]);
 
   const handleConfirmResign = useCallback(() => {
     setShowResignConfirm(false);
     dismissBotDrawOffer();
+    dismissDiegoNudge();
     clearDrawDeclineToast();
     finishMatch({
       reason: 'resignation',
       winner: opposite(playerColorRef.current),
     });
-  }, [clearDrawDeclineToast, dismissBotDrawOffer, finishMatch]);
+  }, [
+    clearDrawDeclineToast,
+    dismissBotDrawOffer,
+    dismissDiegoNudge,
+    finishMatch,
+  ]);
 
   const handleBackToMap = useCallback(() => {
     cancelBotTimer();
     dismissBotDrawOffer();
+    dismissDiegoNudge();
     clearDrawDeclineToast();
     clearBotQuip();
     onBackToMap();
-  }, [cancelBotTimer, clearBotQuip, clearDrawDeclineToast, dismissBotDrawOffer, onBackToMap]);
+  }, [
+    cancelBotTimer,
+    clearBotQuip,
+    clearDrawDeclineToast,
+    dismissBotDrawOffer,
+    dismissDiegoNudge,
+    onBackToMap,
+  ]);
 
   const handleExitToBotsMenu = useCallback(() => {
     cancelBotTimer();
     dismissBotDrawOffer();
+    dismissDiegoNudge();
     clearDrawDeclineToast();
     clearBotQuip();
     onExitToBotsMenu();
-  }, [cancelBotTimer, clearBotQuip, clearDrawDeclineToast, dismissBotDrawOffer, onExitToBotsMenu]);
+  }, [
+    cancelBotTimer,
+    clearBotQuip,
+    clearDrawDeclineToast,
+    dismissBotDrawOffer,
+    dismissDiegoNudge,
+    onExitToBotsMenu,
+  ]);
 
   // Measure responsive square board cleanly on both desktop & mobile viewports
   useEffect(() => {
@@ -2328,13 +3683,15 @@ export default function BotMatchView({
 
   const statusLabel = gameOver
     ? gameOverMeta?.badge ?? 'Match Over'
-    : isBotThinking
-      ? thinkingLabel
-      : chessState.turn === playerColor
-        ? isColorInCheck(chessState.board, playerColor)
-          ? 'Your turn · Check!'
-          : 'Your turn'
-        : 'Bot moving...';
+    : diegoPendingNudge
+      ? 'Your call'
+      : isBotThinking
+        ? thinkingLabel
+        : chessState.turn === playerColor
+          ? isColorInCheck(chessState.board, playerColor)
+            ? 'Your turn · Check!'
+            : 'Your turn'
+          : 'Bot moving...';
 
   const isQuipVisible = Boolean(activeQuip?.visible);
   const isBlockedQuip = activeQuip?.tone === 'blocked';
@@ -2475,6 +3832,7 @@ export default function BotMatchView({
             onClick={() => {
               gameAudio.playCrispClick();
               dismissBotDrawOffer();
+              dismissDiegoNudge();
               clearDrawDeclineToast();
               clearBotQuip();
               onOpenBotsMenu();
@@ -2530,40 +3888,69 @@ export default function BotMatchView({
       <div className="flex-1 min-h-0 w-full flex flex-col lg:flex-row [@media(max-height:450px)_and_(min-width:580px)_and_(max-width:1023px)]:flex-row items-stretch justify-center gap-1.5 lg:gap-4 px-2 lg:px-5 py-1.5 lg:py-3 overflow-hidden">
         {/* Mobile Portrait Opponent + Material + Zero-Shift Speech Bubble */}
         <div className="lg:hidden [@media(max-height:450px)]:hidden shrink-0 flex flex-col gap-1">
-          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-xl bg-[#1A2229] border border-white/10">
+          <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-xl bg-[#1A2229] border border-white/10 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[11px] font-bold text-[#DCE8FA] truncate">
                 {botProfile.name} ({botColor === 'white' ? 'W' : 'B'})
               </span>
-              {isBotThinking && (
+              {isRichard && richardInTimeScramble && !gameOver && (
+                <span
+                  data-testid="richard-low-clock-badge-mobile"
+                  className="max-[420px]:hidden text-[9px] font-bold px-1.5 py-0.5 rounded bg-[#3A2719] border border-[#E6B85C]/60 text-[#F7D78C] whitespace-nowrap shrink-0">
+                  Low clock
+                </span>
+              )}
+              {!isRichard && isBotThinking && (
                 <span
                   className="font-mono-num text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-[#253042] border border-[#6E9CE8]/50 text-[#B4D0FA] whitespace-nowrap shrink-0"
                   aria-live="polite">
                   {thinkingDepth !== null ? `d${thinkingDepth}` : '…'}
                 </span>
               )}
-              <div className="flex items-center -space-x-1 overflow-hidden">
-                {botCaptured.slice(0, 8).map((pt, idx) => (
-                  <ChessPieceIcon
-                    key={`${pt}-${idx}`}
-                    piece={pt}
-                    side={playerColor}
-                    pieceSet={pieceSet}
-                    size={16}
-                  />
-                ))}
-              </div>
-              {playerAdv < 0 && (
+              {!isRichard && (
+                <div className="flex items-center -space-x-1 overflow-hidden">
+                  {botCaptured.slice(0, 8).map((pt, idx) => (
+                    <ChessPieceIcon
+                      key={`${pt}-${idx}`}
+                      piece={pt}
+                      side={playerColor}
+                      pieceSet={pieceSet}
+                      size={16}
+                    />
+                  ))}
+                </div>
+              )}
+              {!isRichard && playerAdv < 0 && (
                 <span className="font-mono-num text-[10px] font-bold text-[#F2B5A7]">
                   +{Math.abs(playerAdv)}
                 </span>
               )}
+              {isRichard && (
+                <DigitalClockBadge
+                  seconds={clockDisplay.botClock}
+                  delayRemaining={RICHARD_DELAY_SEC}
+                  isActive={!gameOver && chessState.turn === botColor}
+                  showDelay={!gameOver && chessState.turn === botColor}
+                  compact
+                  testId="richard-clock-mobile"
+                />
+              )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <span className="text-[11px] font-bold text-[#9FEBE0]">
+              {isRichard && (
+                <DigitalClockBadge
+                  seconds={clockDisplay.playerClock}
+                  delayRemaining={clockDisplay.delayRemaining}
+                  isActive={!gameOver && chessState.turn === playerColor}
+                  showDelay={!gameOver && chessState.turn === playerColor}
+                  compact
+                  testId="player-clock-mobile"
+                />
+              )}
+              <span className="text-[11px] font-bold text-[#9FEBE0] whitespace-nowrap">
                 You ({playerColor === 'white' ? 'W' : 'B'})
               </span>
-              {playerAdv > 0 && (
+              {!isRichard && playerAdv > 0 && (
                 <span className="font-mono-num text-[10px] font-bold text-[#A8F0D2]">
                   +{playerAdv}
                 </span>
@@ -2648,9 +4035,16 @@ export default function BotMatchView({
                   {botProfile.name}
                 </div>
                 <div
-                  className="text-[10px] font-mono-num"
+                  className="flex items-center gap-1 flex-wrap text-[10px] font-mono-num"
                   style={{color: botProfile.textAccent}}>
-                  {botProfile.ratingLabel} • {botColor === 'white' ? 'W' : 'B'}
+                  <span>
+                    {botProfile.ratingLabel} • {botColor === 'white' ? 'W' : 'B'}
+                  </span>
+                  {isRichard && richardInTimeScramble && !gameOver && (
+                    <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-[#3A2719] border border-[#E6B85C]/60 text-[#F7D78C] whitespace-nowrap">
+                      Low clock
+                    </span>
+                  )}
                 </div>
               </div>
               <span
@@ -2670,6 +4064,22 @@ export default function BotMatchView({
                 {isBotThinking ? (thinkingDepth !== null ? `d${thinkingDepth}` : '…') : 'Ready'}
               </span>
             </div>
+
+            {isRichard && (
+              <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                <span className="text-[9.5px] font-semibold text-[#9EB0BE]">
+                  12:00 + 3s
+                </span>
+                <DigitalClockBadge
+                  seconds={clockDisplay.botClock}
+                  delayRemaining={RICHARD_DELAY_SEC}
+                  isActive={!gameOver && chessState.turn === botColor}
+                  showDelay={!gameOver && chessState.turn === botColor}
+                  compact
+                  testId="richard-clock-landscape"
+                />
+              </div>
+            )}
 
             <div
               aria-live="polite"
@@ -2697,11 +4107,20 @@ export default function BotMatchView({
             </div>
           </div>
 
-          <div className="rounded-xl bg-[#161E24] border border-white/10 px-2.5 py-1.5 flex items-center justify-between text-[10.5px] font-mono-num">
-            <span className="text-[#9FEBE0] font-bold">
+          <div className="rounded-xl bg-[#161E24] border border-white/10 px-2.5 py-1.5 flex items-center justify-between gap-1.5 text-[10.5px] font-mono-num">
+            <span className="text-[#9FEBE0] font-bold whitespace-nowrap">
               You ({playerColor === 'white' ? 'W' : 'B'})
             </span>
-            {playerAdv !== 0 ? (
+            {isRichard ? (
+              <DigitalClockBadge
+                seconds={clockDisplay.playerClock}
+                delayRemaining={clockDisplay.delayRemaining}
+                isActive={!gameOver && chessState.turn === playerColor}
+                showDelay={!gameOver && chessState.turn === playerColor}
+                compact
+                testId="player-clock-landscape"
+              />
+            ) : playerAdv !== 0 ? (
               <span
                 className={
                   playerAdv > 0
@@ -2741,11 +4160,18 @@ export default function BotMatchView({
                     {botProfile.name}
                   </div>
                   <div
-                    className="flex items-center gap-1.5 text-[11px] font-mono-num"
+                    className="flex items-center gap-1.5 flex-wrap text-[11px] font-mono-num"
                     style={{color: botProfile.textAccent}}>
                     <span>{botProfile.ratingLabel}</span>
                     <span>•</span>
                     <span className="capitalize">{botColor}</span>
+                    {isRichard && richardInTimeScramble && !gameOver && (
+                      <span
+                        data-testid="richard-low-clock-badge"
+                        className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-[#3A2719] border border-[#E6B85C]/60 text-[#F7D78C] whitespace-nowrap">
+                        Low clock
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2828,6 +4254,43 @@ export default function BotMatchView({
               </p>
             </div>
           </div>
+
+          {/* Richard-only Digital Chess Clock (12:00 + 3s Simple Delay, Zero Layout Shift) */}
+          {isRichard && (
+            <div
+              data-testid="richard-clock-panel"
+              className="rounded-xl bg-[#161E24] border border-white/10 px-3 py-2 flex flex-col gap-1.5 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#9BC0FA] truncate">
+                    Richard ({botColor === 'white' ? 'W' : 'B'})
+                  </span>
+                </div>
+                <DigitalClockBadge
+                  seconds={clockDisplay.botClock}
+                  delayRemaining={RICHARD_DELAY_SEC}
+                  isActive={!gameOver && chessState.turn === botColor}
+                  showDelay={!gameOver && chessState.turn === botColor}
+                  testId="richard-clock-desktop"
+                />
+              </div>
+              <div className="h-px bg-white/8" />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#72DCD0] truncate">
+                    You ({playerColor === 'white' ? 'W' : 'B'})
+                  </span>
+                </div>
+                <DigitalClockBadge
+                  seconds={clockDisplay.playerClock}
+                  delayRemaining={clockDisplay.delayRemaining}
+                  isActive={!gameOver && chessState.turn === playerColor}
+                  showDelay={!gameOver && chessState.turn === playerColor}
+                  testId="player-clock-desktop"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Material & Captured Pieces */}
           <div className="rounded-xl bg-[#161E24] border border-white/10 px-3 py-2 flex flex-col gap-1.5 shrink-0">
@@ -2983,6 +4446,35 @@ export default function BotMatchView({
             </div>
           )}
 
+          {/* Diego Blunder Nudge Inline Callout (Desktop — always shown even if quips muted) */}
+          {diegoPendingNudge && !gameOver && (
+            <div
+              role="region"
+              aria-label="Blunder nudge"
+              data-testid="diego-blunder-nudge"
+              className="rounded-xl bg-[#182C2A] border border-[#4AB3A6]/75 p-2.5 flex flex-col gap-2 shrink-0">
+              <p className="text-xs font-medium text-[#DCF8F3] leading-snug">
+                {diegoPendingNudge.text}
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleDiegoTakeItBack}
+                  data-testid="diego-take-back-btn"
+                  className="min-h-[44px] px-2 rounded-lg bg-[#2E7D73] hover:bg-[#389488] text-xs font-bold text-white border border-[#96DCD2]/45 transition-colors whitespace-nowrap">
+                  Take it back
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDiegoPlayOn}
+                  data-testid="diego-play-on-btn"
+                  className="min-h-[44px] px-2 rounded-lg bg-[#2B3840] hover:bg-[#384852] text-xs font-bold text-[#F5F2EB] border border-white/18 transition-colors whitespace-nowrap">
+                  Play on
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Non-Blocking Inline Bot Draw Offer Banner (Desktop) */}
           {pendingBotDrawOffer && !gameOver && (
             <div
@@ -2990,7 +4482,7 @@ export default function BotMatchView({
               aria-label="Draw offer"
               className="rounded-xl bg-[#1F2D2B] border border-[#4AB3A6]/70 p-2.5 flex flex-col gap-2 shrink-0">
               <div className="text-xs font-bold text-[#E6F7F4] leading-snug">
-                {botProfile.name} offers a draw
+                {botProfile.name} offers a draw.
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -3137,6 +4629,34 @@ export default function BotMatchView({
             aria-live="polite"
             className="px-2.5 py-1.5 bg-[#273138] border-b border-[#E6B85C]/55 text-[11px] font-medium text-[#F7EAD0] leading-snug">
             {drawDeclineToast}
+          </div>
+        )}
+        {/* Diego Blunder Nudge Inline Callout (Mobile — opaque matte, >= 44px targets, always shown even if muted) */}
+        {diegoPendingNudge && !gameOver && (
+          <div
+            role="region"
+            aria-label="Blunder nudge"
+            data-testid="diego-blunder-nudge-mobile"
+            className="px-2.5 py-2 bg-[#182C2A] border-b border-[#4AB3A6]/75 flex flex-col gap-1.5">
+            <p className="text-[11.5px] font-medium text-[#DCF8F3] leading-snug">
+              {diegoPendingNudge.text}
+            </p>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={handleDiegoTakeItBack}
+                data-testid="diego-take-back-btn-mobile"
+                className="min-h-[44px] px-2.5 rounded-lg bg-[#2E7D73] active:bg-[#389488] text-xs font-bold text-white border border-[#96DCD2]/45 whitespace-nowrap">
+                Take it back
+              </button>
+              <button
+                type="button"
+                onClick={handleDiegoPlayOn}
+                data-testid="diego-play-on-btn-mobile"
+                className="min-h-[44px] px-2.5 rounded-lg bg-[#2B3840] active:bg-[#384852] text-xs font-bold text-[#F5F2EB] border border-white/18 whitespace-nowrap">
+                Play on
+              </button>
+            </div>
           </div>
         )}
         {pendingBotDrawOffer && !gameOver && (

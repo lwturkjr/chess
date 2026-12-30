@@ -403,7 +403,7 @@ export function BonusModePreviewModal({
                 ? `Preview unlocked via Unlock All (real progress: ${totalEarnedStars}/${mode.requiredStars} ★).`
                 : mode.isPlayable
                   ? isBotsMode
-                    ? 'All 5 bots are live: Beginner (Curious Novice 450, Tactical Learner 850, Club Challenger 1200) and Advanced (Tournament Tactician 1650, Tony 1950)!'
+                    ? 'All 8 bots are live: Beginner (Curious Novice 450, Tactical Learner 850, Club Challenger 1200), Advanced (Tournament Tactician 1650 + Club Regulars: Tony, Diego & Richard · 1950), and Unorthodox (Lloyd 1500)!'
                     : 'Wing 1 (Rook Endgames) is live now! Wings 2 & 3 are coming soon.'
                   : 'You reached the star milestone! This bonus mode is in development.'
               : `Earn ${mode.requiredStars} total stars across Chapters 1–12 & Bonus Vault using calm in-game mastery.`}
@@ -484,7 +484,7 @@ export function BonusModePreviewModal({
                 onOpenBeginnerBots();
               }}
               className="w-full min-h-[46px] px-4 py-2 rounded-xl bg-[#6E9CE8] hover:bg-[#82ABF0] text-[#0E1928] font-bold text-sm border border-[#C2DAFF]/60 transition-colors">
-              Open Bots (5)
+              Open Bots ({mode.playableBotsCount ?? 8})
             </button>
           ) : mode.isPlayable && isUnlocked && onOpenAdvancedEndgames ? (
             <button

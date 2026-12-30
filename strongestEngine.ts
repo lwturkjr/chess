@@ -25,6 +25,8 @@ import {
   computePositionKey,
   createStandardGame,
   getLegalMovesForState,
+  isInsufficientMaterial,
+  isSquareAttacked,
   opposite,
 } from './chessRules';
 
@@ -1545,6 +1547,7 @@ interface StrongestSearchCtx {
   cancelled: boolean;
   isCancelled?: () => boolean;
   maxQDepth: number;
+  skipTt?: boolean;
 }
 
 function checkLimits(ctx: StrongestSearchCtx): boolean {
@@ -1697,10 +1700,15 @@ function negamax(
   const hi = pos.hashHi;
   const lo = pos.hashLo;
 
-  // Probe bounded Transposition Table
+  // Probe bounded Transposition Table (skipped during stateless blunder-nudge evals)
   let ttMoveCode = -1;
   const ttIdx = (hi >>> 0) & TT_MASK;
-  if (ttDepth[ttIdx] >= 0 && ttHi[ttIdx] === hi && ttLo[ttIdx] === lo) {
+  if (
+    !ctx.skipTt &&
+    ttDepth[ttIdx] >= 0 &&
+    ttHi[ttIdx] === hi &&
+    ttLo[ttIdx] === lo
+  ) {
     ttMoveCode = ttMove[ttIdx];
     if (ply > 0 && ttDepth[ttIdx] >= depth) {
       const tScore = scoreFromTt(ttScore[ttIdx], ply);
@@ -1778,8 +1786,8 @@ function negamax(
     return sideInCheck ? -(SCORE_MATE - ply) : 0;
   }
 
-  // Store bound cleanly in TT (skip storing root or aborted searches)
-  if (!ctx.aborted && ply > 0) {
+  // Store bound cleanly in TT (skip storing root, aborted, or stateless nudge searches)
+  if (!ctx.skipTt && !ctx.aborted && ply > 0) {
     const flag =
       bestValue <= origAlpha
         ? TT_UPPER
@@ -1805,6 +1813,28 @@ export interface StrongestSearchOptions {
   timeBudgetMs?: number;
   /** Maximum iterative deepening depth (default 6). */
   maxDepth?: number;
+  /**
+   * Optional candidate-move window in centipawns (default 0 = exact deterministic
+   * max-strength play). Used only by Richard during time scramble.
+   */
+  candidateWindowCp?: number;
+  /**
+   * Optional probability (0..1) of stopping early after Depth 2 completes when
+   * not in check and not facing/holding immediate mate.
+   */
+  earlyDepth2BlinkChance?: number;
+  /**
+   * Optional probability (0..1) of capping search 1 ply shallower (always keeping
+   * at least Depth 2 + full quiescence) when not in check and not facing/holding
+   * forced mate. Used only by Richard in heavy time scramble (< 30s).
+   */
+  onePlyShallowerChance?: number;
+  /**
+   * When true, adds an explicit 1-move Queen/Rook blunder guard (loss >= 450 cp
+   * or 1-ply undefended Q/R hang) on top of forced-mate and winning-repetition
+   * guards. Used only by Richard in clock-based time trouble.
+   */
+  enableBlunderGuard?: boolean;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -1850,10 +1880,13 @@ export async function pickStrongestMoveAsync(
   const mateIn1 = legal.find((m) => m.isCheckmate);
   if (mateIn1) return mateIn1;
 
-  const maxDepth = Math.max(2, Math.min(8, options.maxDepth ?? DEFAULT_MAX_DEPTH));
-  const timeBudgetMs = Math.max(200, options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
+  const requestedMaxDepth = Math.max(2, Math.min(8, options.maxDepth ?? DEFAULT_MAX_DEPTH));
+  const onePlyShallowerChance = Math.max(
+    0,
+    Math.min(1, options.onePlyShallowerChance ?? 0),
+  );
+  const baseTimeBudgetMs = Math.max(200, options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
   const startTime = nowMs();
-  const deadlineMs = startTime + timeBudgetMs;
 
   bumpTtGeneration();
   const pos = createSearchPosition();
@@ -1926,7 +1959,7 @@ export async function pickStrongestMoveAsync(
   rootEntries.sort((a, b) => b.orderScore - a.orderScore);
 
   const ctx: StrongestSearchCtx = {
-    deadlineMs,
+    deadlineMs: startTime + baseTimeBudgetMs,
     sliceDeadlineMs: startTime + SLICE_BUDGET_MS,
     nodes: 0,
     maxNodes: MAX_NODES_PER_SEARCH,
@@ -1937,9 +1970,37 @@ export async function pickStrongestMoveAsync(
     maxQDepth,
   };
 
+  const candidateWindowCp = Math.max(0, options.candidateWindowCp ?? 0);
+  const earlyDepth2BlinkChance = Math.max(
+    0,
+    Math.min(1, options.earlyDepth2BlinkChance ?? 0),
+  );
+  const enableBlunderGuard = Boolean(options.enableBlunderGuard);
+  const rootInCheck = inCheck(pos, pos.side);
+
+  // Heavy time scramble (~8% chance): 1-ply shallower search when not in check
+  // (always keeping at least Depth 2 + full quiescence).
+  const rollShallower =
+    onePlyShallowerChance > 0 &&
+    !rootInCheck &&
+    Math.random() < onePlyShallowerChance;
+  const maxDepth = rollShallower
+    ? Math.max(2, requestedMaxDepth - 1)
+    : requestedMaxDepth;
+  const timeBudgetMs = rollShallower
+    ? Math.max(200, Math.round(baseTimeBudgetMs * 0.65))
+    : baseTimeBudgetMs;
+  const deadlineMs = startTime + timeBudgetMs;
+  ctx.deadlineMs = deadlineMs;
+
   let bestMoveOverall: ChessMove = rootEntries[0].move;
   let bestScoreOverall = -SCORE_INF;
   let completedDepth = 0;
+  let lastCompletedEntries: Array<{
+    move: ChessMove;
+    score: number;
+    repeatsPriorPosition: boolean;
+  }> = [];
 
   // Iterative deepening: Depth 1 -> maxDepth
   for (let depth = 1; depth <= maxDepth; depth++) {
@@ -2041,10 +2102,25 @@ export async function pickStrongestMoveAsync(
       bestScoreOverall = iterBestScore;
       completedDepth = depth;
 
+      const snapshot: Array<{
+        move: ChessMove;
+        score: number;
+        repeatsPriorPosition: boolean;
+      }> = [];
       for (let i = 0; i < rootEntries.length; i++) {
-        const s = iterScores.get(rootEntries[i]);
-        if (s !== undefined) rootEntries[i].lastScore = s;
+        const entry = rootEntries[i];
+        const s = iterScores.get(entry);
+        if (s !== undefined) {
+          entry.lastScore = s;
+          snapshot.push({
+            move: entry.move,
+            score: s,
+            repeatsPriorPosition: entry.repeatsPriorPosition,
+          });
+        }
       }
+      lastCompletedEntries = snapshot;
+
       rootEntries.sort((a, b) => {
         if (a.lastScore !== b.lastScore) return b.lastScore - a.lastScore;
         if (a.capturedVal !== b.capturedVal) return b.capturedVal - a.capturedVal;
@@ -2071,6 +2147,15 @@ export async function pickStrongestMoveAsync(
       ) {
         break;
       }
+      // Optional Depth-2 blink (Richard time scramble only: never when in check or mate!)
+      if (
+        depth === 2 &&
+        earlyDepth2BlinkChance > 0 &&
+        !rootInCheck &&
+        Math.random() < earlyDepth2BlinkChance
+      ) {
+        break;
+      }
       // Stop cleanly if time budget is nearly exhausted before starting next depth
       if (depth >= 2 && nowMs() >= deadlineMs - 20) {
         break;
@@ -2087,5 +2172,302 @@ export async function pickStrongestMoveAsync(
 
   void completedDepth;
   if (isCancelled?.()) return null;
+
+  // Richard clock-based time-trouble selection: pick among completed-depth root
+  // moves within `candidateWindowCp`, strictly guarding against forced mates,
+  // winning repetition/stalemate draws, and (when `enableBlunderGuard` is true)
+  // 1-move Queen/Rook hangs or >= 450 cp losses. (0 cp = Tony / Diego / full-clock Richard.)
+  if (
+    candidateWindowCp > 0 &&
+    lastCompletedEntries.length > 1 &&
+    bestScoreOverall < MATE_THRESHOLD &&
+    bestScoreOverall > -MATE_THRESHOLD
+  ) {
+    const bestHangsQR = enableBlunderGuard
+      ? isOnePlyUndefendedQueenOrRookHang(state, bestMoveOverall, botColor)
+      : false;
+    const safePool = lastCompletedEntries.filter((cand) => {
+      if (bestScoreOverall - cand.score > candidateWindowCp) return false;
+      if (cand.score <= -MATE_THRESHOLD) return false;
+      if (enableBlunderGuard && bestScoreOverall - cand.score >= 450) {
+        return false;
+      }
+      if (
+        enableBlunderGuard &&
+        !bestHangsQR &&
+        isOnePlyUndefendedQueenOrRookHang(state, cand.move, botColor)
+      ) {
+        return false;
+      }
+      if (
+        bestScoreOverall > 100 &&
+        (cand.repeatsPriorPosition || cand.move.isStalemate || cand.score === 0)
+      ) {
+        return false;
+      }
+      if (bestScoreOverall > 50 && cand.repeatsPriorPosition) {
+        return false;
+      }
+      return true;
+    });
+    if (safePool.length > 1) {
+      return safePool[Math.floor(Math.random() * safePool.length)].move;
+    }
+    if (safePool.length === 1) {
+      return safePool[0].move;
+    }
+  }
+
   return bestMoveOverall;
+}
+
+/**
+ * Explicit 1-ply blunder guard checking whether moving a Queen or Rook leaves
+ * it hanging undefended to an enemy attacker without capturing equal/higher value.
+ */
+function isOnePlyUndefendedQueenOrRookHang(
+  state: ChessGameState,
+  move: ChessMove,
+  moverColor: Color,
+): boolean {
+  const landedType = move.promotion ?? move.pieceType;
+  if (landedType !== 'queen' && landedType !== 'rook') return false;
+  const myVal = landedType === 'queen' ? 900 : 500;
+  const capturedVal =
+    move.isCapture && move.capturedType
+      ? PIECE_VALUES[pieceTypeToCode(move.capturedType, opposite(moverColor))]
+      : 0;
+  if (capturedVal >= myVal) return false;
+
+  const after = applyMove(state, move);
+  const enemy = opposite(moverColor);
+  const attacked = isSquareAttacked(after.board, move.toRow, move.toCol, enemy);
+  if (!attacked) return false;
+  const defended = isSquareAttacked(
+    after.board,
+    move.toRow,
+    move.toCol,
+    moverColor,
+  );
+  return !defended;
+}
+
+// ============================================================================
+// CLUB REGULARS HELPERS (Diego Blunder Nudge & Richard Time Scramble / Resign)
+// ============================================================================
+
+const BLUNDER_MATE_CLAMP = 10000;
+const BLUNDER_MAX_NODES = 160000;
+const BLUNDER_DEADLINE_MS = 220;
+
+/**
+ * Fast 1-ply checkmate detector on an internal `SearchPosition`: returns true
+ * if the side to move has any legal move delivering immediate checkmate.
+ */
+function hasMateInOnePos(pos: SearchPosition): boolean {
+  const buf = pos.moveBufs[Math.min(pos.undoPly + 1, pos.moveBufs.length - 1)];
+  const count = generateMoves(pos, buf, false);
+  for (let i = 0; i < count; i++) {
+    const m = buf[i];
+    if (!makeMove(pos, m)) continue;
+    const isMate = inCheck(pos, pos.side) && !hasAnyLegalMove(pos);
+    popHistory(pos);
+    unmakeMove(pos, m);
+    if (isMate) return true;
+  }
+  return false;
+}
+
+/**
+ * Fast bounded 2-ply forced mate detector on an internal `SearchPosition`:
+ * returns true if the side to move has a forcing move `m` (not already
+ * mate-in-1) such that every legal reply by the defender permits mate-in-1.
+ */
+function hasForcedMateInTwoPos(
+  pos: SearchPosition,
+  deadlineMs: number,
+  nodesLeft: {value: number},
+): boolean {
+  if (nodesLeft.value <= 0 || nowMs() >= deadlineMs) return false;
+  const attBuf =
+    pos.moveBufs[Math.min(pos.undoPly + 1, pos.moveBufs.length - 1)];
+  const attCount = generateMoves(pos, attBuf, false);
+
+  // Copy & lightly prioritize checks/captures/promotions for fast early exit
+  const candidates: Array<{m: number; prio: number}> = [];
+  for (let i = 0; i < attCount; i++) {
+    const m = attBuf[i];
+    let prio = 0;
+    if (couldGiveCheckFast(pos, m)) prio += 100;
+    if ((m & FLAG_CAPTURE) !== 0) prio += 30;
+    if (((m >> 12) & 7) !== PROMO_NONE) prio += 45;
+    candidates.push({m, prio});
+  }
+  candidates.sort((a, b) => b.prio - a.prio);
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (nodesLeft.value <= 0 || nowMs() >= deadlineMs) return false;
+    const m = candidates[i].m;
+    if (!makeMove(pos, m)) continue;
+
+    const defInCheck = inCheck(pos, pos.side);
+    const defBuf =
+      pos.moveBufs[Math.min(pos.undoPly + 1, pos.moveBufs.length - 1)];
+    const defCount = generateMoves(pos, defBuf, false);
+
+    let defLegal = 0;
+    let foundEscape = false;
+    for (let j = 0; j < defCount; j++) {
+      if (nodesLeft.value <= 0 || nowMs() >= deadlineMs) {
+        foundEscape = true;
+        break;
+      }
+      const dm = defBuf[j];
+      if (!makeMove(pos, dm)) continue;
+      defLegal += 1;
+      nodesLeft.value -= 1;
+      const matedNext = hasMateInOnePos(pos);
+      popHistory(pos);
+      unmakeMove(pos, dm);
+      if (!matedNext) {
+        foundEscape = true;
+        break;
+      }
+    }
+
+    popHistory(pos);
+    unmakeMove(pos, m);
+
+    if (defLegal === 0) {
+      // Immediate checkmate counts; stalemate is a draw, NOT forced mate!
+      if (defInCheck) return true;
+      continue;
+    }
+    if (!foundEscape) return true;
+  }
+
+  return false;
+}
+
+function clampBlunderScore(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  if (raw >= MATE_THRESHOLD) return BLUNDER_MATE_CLAMP;
+  if (raw <= -MATE_THRESHOLD) return -BLUNDER_MATE_CLAMP;
+  return Math.max(-BLUNDER_MATE_CLAMP, Math.min(BLUNDER_MATE_CLAMP, raw));
+}
+
+/**
+ * Fast, stateless Depth-2 alpha-beta + quiescence evaluation for **Diego's**
+ * `"Blunder Nudge"` mechanic, returned strictly from `perspective`'s point of
+ * view in centipawns (positive = good for `perspective`, mate clamped to ±10000).
+ * Also runs a fast bounded mate-in-1 / forced mate-in-2 scan for the side to
+ * move so quiet mate-in-2 blunders are caught reliably without freezing the UI.
+ */
+export function evaluateForBlunderNudge(
+  state: ChessGameState,
+  perspective: Color,
+  positionCounts?: Readonly<Record<string, number>> | ReadonlyMap<string, number>,
+): number {
+  const legal = getLegalMovesForState(state, state.turn);
+  const turnSign = state.turn === perspective ? 1 : -1;
+
+  if (legal.length === 0) {
+    // Checkmate or stalemate
+    const posCheck = createSearchPosition();
+    loadStateIntoPos(posCheck, state);
+    if (inCheck(posCheck, posCheck.side)) {
+      return turnSign * -BLUNDER_MATE_CLAMP;
+    }
+    return 0;
+  }
+  if (isInsufficientMaterial(state.board) || state.halfMoveClock >= 100) {
+    return 0;
+  }
+
+  const pos = createSearchPosition();
+  loadStateIntoPos(pos, state);
+  seedPositionHistory(pos, state, positionCounts);
+
+  // Instant mate-in-1 detection for side to move
+  if (hasMateInOnePos(pos)) {
+    return turnSign * BLUNDER_MATE_CLAMP;
+  }
+
+  // Fast bounded forced mate-in-2 scan (catches quiet mate-in-2 blunders too!)
+  const startMs = nowMs();
+  const nodesLeft = {value: 900};
+  if (hasForcedMateInTwoPos(pos, startMs + 28, nodesLeft)) {
+    return turnSign * BLUNDER_MATE_CLAMP;
+  }
+
+  let nonKingCount = 0;
+  for (let sq = 0; sq < 64; sq++) {
+    const p = pos.board[sq];
+    if (p !== EMPTY && p !== WK && p !== BK) nonKingCount += 1;
+  }
+  const maxQDepth = nonKingCount <= 14 ? MAX_Q_DEPTH_EG : MAX_Q_DEPTH_MG;
+
+  const ctx: StrongestSearchCtx = {
+    deadlineMs: startMs + BLUNDER_DEADLINE_MS,
+    sliceDeadlineMs: startMs + BLUNDER_DEADLINE_MS,
+    nodes: 0,
+    maxNodes: BLUNDER_MAX_NODES,
+    enforceLimits: true,
+    aborted: false,
+    cancelled: false,
+    maxQDepth,
+    skipTt: true,
+  };
+
+  const scoreForSideToMove = negamax(pos, 2, 0, -SCORE_INF, SCORE_INF, ctx);
+  const clamped = clampBlunderScore(
+    ctx.aborted ? evaluatePositionFast(pos) : scoreForSideToMove,
+  );
+  return clamped * turnSign;
+}
+
+/**
+ * Checks whether **Richard (`1950`)** is in clock-driven time trouble (`< 120s`).
+ * Old ply >= 60 and piece-count triggers have been completely removed.
+ */
+export function isRichardTimeScramble(richardClockSec: number): boolean {
+  return richardClockSec < 120;
+}
+
+/**
+ * Checks whether **every legal move** available to the side to move (`state.turn`)
+ * allows the opponent an unavoidable checkmate on the very next move.
+ * Returns `false` if:
+ * - there are 0 legal moves (already checkmate or stalemate),
+ * - any legal move delivers checkmate, stalemate, insufficient material,
+ *   threefold repetition, or 50-move draw,
+ * - or any legal move survives without allowing opponent mate-in-1.
+ */
+export function isUnstoppableMateInOneForOpponent(
+  state: ChessGameState,
+): boolean {
+  const defender = state.turn;
+  const legal = getLegalMovesForState(state, defender);
+  if (legal.length === 0) return false;
+
+  const pos = createSearchPosition();
+
+  for (let i = 0; i < legal.length; i++) {
+    const m = legal[i];
+    if (m.isCheckmate || m.isStalemate) return false;
+
+    const next = applyMove(state, m);
+    if (isInsufficientMaterial(next.board)) return false;
+    const nextKey = computePositionKey(next);
+    if ((next.positionCounts[nextKey] ?? 0) >= 3 || next.halfMoveClock >= 100) {
+      return false;
+    }
+
+    loadStateIntoPos(pos, next);
+    if (!hasMateInOnePos(pos)) {
+      return false;
+    }
+  }
+
+  return true;
 }

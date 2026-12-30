@@ -77,7 +77,8 @@ export type GameOverReason =
   | 'threefold_repetition'
   | 'fifty_move_rule'
   | 'agreement'
-  | 'resignation';
+  | 'resignation'
+  | 'timeout';
 
 export interface GameOverInfo {
   reason: GameOverReason;
@@ -1025,6 +1026,30 @@ export function isInsufficientMaterial(
 }
 
 /**
+ * Checks whether `color` alone possesses sufficient mating material:
+ * any pawn, queen, or rook; >= 2 knights; bishop + knight; or >= 2 bishops.
+ */
+export function hasSufficientMatingMaterial(
+  state: ChessGameState,
+  color: Color,
+): boolean {
+  let bishops = 0;
+  let knights = 0;
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = state.board[r][c];
+      if (!p || p.color !== color) continue;
+      if (p.type === 'pawn' || p.type === 'queen' || p.type === 'rook') {
+        return true;
+      }
+      if (p.type === 'bishop') bishops += 1;
+      else if (p.type === 'knight') knights += 1;
+    }
+  }
+  return knights >= 2 || bishops >= 2 || (bishops >= 1 && knights >= 1);
+}
+
+/**
  * Evaluates all chess game-over conditions for `state`.
  * Returns null if the game is still active.
  */
@@ -1183,6 +1208,8 @@ export function getPgnTerminationLabel(gameOver?: GameOverInfo | null): string {
       return '50-move rule';
     case 'agreement':
       return 'Draw by agreement';
+    case 'timeout':
+      return 'Time forfeit';
   }
 }
 

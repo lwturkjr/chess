@@ -6374,7 +6374,7 @@ export default function App() {
                   Middlegame Strategy &amp; Complex Tactics (Ch. 11), Club
                   Readiness Final Exam (Ch. 12: 8 untagged positions), plus the
                   Bonus Vault (Opening Repertoire: 20 drills, Advanced Endgames:
-                  Lucena &amp; Philidor, and 5 playable Bots)!
+                  Lucena &amp; Philidor, and 8 playable Bots)!
                 </p>
               </div>
             </div>

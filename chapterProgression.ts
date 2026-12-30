@@ -60,7 +60,10 @@ export type BotId =
   | 'tactical_learner'
   | 'club_challenger'
   | 'tournament_tactician'
-  | 'strongest';
+  | 'strongest'
+  | 'diego'
+  | 'richard'
+  | 'lloyd';
 
 export interface BotStatsMap {
   curious_novice: BotMatchRecord;
@@ -68,6 +71,9 @@ export interface BotStatsMap {
   club_challenger: BotMatchRecord;
   tournament_tactician: BotMatchRecord;
   strongest: BotMatchRecord;
+  diego: BotMatchRecord;
+  richard: BotMatchRecord;
+  lloyd: BotMatchRecord;
 }
 
 export const DEFAULT_BOT_STATS: BotStatsMap = {
@@ -76,6 +82,9 @@ export const DEFAULT_BOT_STATS: BotStatsMap = {
   club_challenger: {wins: 0, draws: 0, losses: 0},
   tournament_tactician: {wins: 0, draws: 0, losses: 0},
   strongest: {wins: 0, draws: 0, losses: 0},
+  diego: {wins: 0, draws: 0, losses: 0},
+  richard: {wins: 0, draws: 0, losses: 0},
+  lloyd: {wins: 0, draws: 0, losses: 0},
 };
 
 export interface SavedProgress {
@@ -204,6 +213,9 @@ export const DEFAULT_PROGRESS: SavedProgress = {
     club_challenger: {wins: 0, draws: 0, losses: 0},
     tournament_tactician: {wins: 0, draws: 0, losses: 0},
     strongest: {wins: 0, draws: 0, losses: 0},
+    diego: {wins: 0, draws: 0, losses: 0},
+    richard: {wins: 0, draws: 0, losses: 0},
+    lloyd: {wins: 0, draws: 0, losses: 0},
   },
   unlockAll: false,
   sfxMuted: false,
@@ -243,6 +255,9 @@ export function getAllBotStats(progress: SavedProgress): BotStatsMap {
       progress.botStats?.tournament_tactician,
     ),
     strongest: sanitizeBotRecord(progress.botStats?.strongest),
+    diego: sanitizeBotRecord(progress.botStats?.diego),
+    richard: sanitizeBotRecord(progress.botStats?.richard),
+    lloyd: sanitizeBotRecord(progress.botStats?.lloyd),
   };
 }
 
@@ -254,19 +269,28 @@ export function getTotalBotStats(progress: SavedProgress): BotMatchRecord {
       all.tactical_learner.wins +
       all.club_challenger.wins +
       all.tournament_tactician.wins +
-      all.strongest.wins,
+      all.strongest.wins +
+      all.diego.wins +
+      all.richard.wins +
+      all.lloyd.wins,
     draws:
       all.curious_novice.draws +
       all.tactical_learner.draws +
       all.club_challenger.draws +
       all.tournament_tactician.draws +
-      all.strongest.draws,
+      all.strongest.draws +
+      all.diego.draws +
+      all.richard.draws +
+      all.lloyd.draws,
     losses:
       all.curious_novice.losses +
       all.tactical_learner.losses +
       all.club_challenger.losses +
       all.tournament_tactician.losses +
-      all.strongest.losses,
+      all.strongest.losses +
+      all.diego.losses +
+      all.richard.losses +
+      all.lloyd.losses,
   };
 }
 
@@ -792,6 +816,9 @@ export function saveDataToProgress(data: SquareOneSaveData): SavedProgress {
       club_challenger: sanitizeBotRecord(data.bots.club_challenger),
       tournament_tactician: sanitizeBotRecord(data.bots.tournament_tactician),
       strongest: sanitizeBotRecord(data.bots.strongest),
+      diego: sanitizeBotRecord(data.bots.diego),
+      richard: sanitizeBotRecord(data.bots.richard),
+      lloyd: sanitizeBotRecord(data.bots.lloyd),
     },
     unlockAll: Boolean(data.unlocks.unlockAll),
     sfxMuted,
@@ -834,6 +861,9 @@ export function progressToSaveData(progress: SavedProgress): SquareOneSaveData {
         progress.botStats?.tournament_tactician,
       ),
       strongest: sanitizeBotRecord(progress.botStats?.strongest),
+      diego: sanitizeBotRecord(progress.botStats?.diego),
+      richard: sanitizeBotRecord(progress.botStats?.richard),
+      lloyd: sanitizeBotRecord(progress.botStats?.lloyd),
     },
     settings: {
       pieceSet: isValidPieceSet(progress.pieceSet) ? progress.pieceSet : 'flat',

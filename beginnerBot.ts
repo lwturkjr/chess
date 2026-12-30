@@ -42,7 +42,7 @@ import {
   PIECE_VALUE_CP,
 } from './chessRules';
 
-export type BotTier = 'beginner' | 'advanced';
+export type BotTier = 'beginner' | 'advanced' | 'unorthodox';
 
 export interface BeginnerBotProfile {
   id: BotId;
@@ -150,11 +150,72 @@ export const ADVANCED_BOT_PROFILES: ReadonlyArray<BeginnerBotProfile> = [
     description:
       'The boardwalk shark. Slick-talking, razor-sharp, and plays for keeps—no takebacks at his table, so leave your blunders at home.',
   },
+  {
+    id: 'diego',
+    name: 'Diego',
+    tier: 'advanced',
+    rating: 1950,
+    ratingLabel: '1950',
+    eloTag: 1950,
+    accent: '#4AB3A6',
+    bgTint: 'rgba(74, 179, 166, 0.16)',
+    borderTint: 'rgba(74, 179, 166, 0.6)',
+    badgeBg: '#182C2A',
+    avatarBg: '#21403D',
+    textAccent: '#9EF0E5',
+    tagline: 'Friendly club sparring · blunder nudge',
+    description:
+      'Your friendly club sparring partner. Plays sharp chess, skips the ego, and taps the brakes if you hang something big—takebacks are always on the table.',
+  },
+  {
+    id: 'richard',
+    name: 'Richard',
+    tier: 'advanced',
+    rating: 1950,
+    ratingLabel: '1950',
+    eloTag: 1950,
+    accent: '#6E9CE8',
+    bgTint: 'rgba(110, 156, 232, 0.16)',
+    borderTint: 'rgba(110, 156, 232, 0.6)',
+    badgeBg: '#192638',
+    avatarBg: '#233852',
+    textAccent: '#B8D4FC',
+    tagline: 'Practical club regular · clock scramble',
+    description:
+      'The polite, practical club regular. Keeps it crisp early, watches the clock tick down in the endgame, and always knows when to tip his King with grace.',
+  },
+];
+
+export const UNORTHODOX_BOT_PROFILES: ReadonlyArray<BeginnerBotProfile> = [
+  {
+    id: 'lloyd',
+    name: 'Lloyd',
+    tier: 'unorthodox',
+    rating: 1500,
+    ratingLabel: '1500',
+    eloTag: 1500,
+    accent: '#E0844E',
+    bgTint: 'rgba(224, 132, 78, 0.16)',
+    borderTint: 'rgba(224, 132, 78, 0.58)',
+    badgeBg: '#2B1F19',
+    avatarBg: '#422D21',
+    textAccent: '#FBC6A2',
+    tagline: 'Offbeat f-pawn specialist · app creator',
+    description:
+      'Offbeat f-pawn specialist & app creator — Bird, Classical Dutch, Marshall Scandinavian, and zero respect for mainstream theory.',
+  },
+];
+
+export const CLUB_REGULAR_BOT_IDS: ReadonlyArray<BotId> = [
+  'strongest',
+  'diego',
+  'richard',
 ];
 
 export const ALL_BOT_PROFILES: ReadonlyArray<BeginnerBotProfile> = [
   ...BEGINNER_BOT_PROFILES,
   ...ADVANCED_BOT_PROFILES,
+  ...UNORTHODOX_BOT_PROFILES,
 ];
 
 export function getBotProfile(botId: BotId): BeginnerBotProfile {
@@ -1824,6 +1885,9 @@ const CLUB_SOFT_DEPTH2_BLINK_CHANCE = 0.22;
 const CLUB_SOFT_TIE_WINDOW_CP = 60;
 const CLUB_SOFT_ROOT_WINDOW_MARGIN_CP = 75;
 const CLUB_SOFT_PIECE_DROP_GUARD_CP = 250;
+const LLOYD_DEPTH2_BLINK_CHANCE = 0.12;
+const LLOYD_TIE_WINDOW_CP = 25;
+const LLOYD_ROOT_WINDOW_MARGIN_CP = 40;
 
 const PASSED_PAWN_BONUS_MG = [0, 10, 18, 30, 50, 85, 145, 0];
 const PASSED_PAWN_BONUS_EG = [0, 18, 34, 62, 108, 175, 280, 0];
@@ -3087,15 +3151,19 @@ function negamaxClub(
 }
 
 interface ClubEngineOptions {
-  /** Softened Club Challenger (1200) blinks to Depth 2 ~22% on non-forced middlegame moves. */
+  /** Softened Club Challenger (1200) / Lloyd (1500) occasionally blink to Depth 2 on quiet middlegame moves. */
   allowDepth2Blink: boolean;
+  /** Optional custom blink probability (defaults to 0.22 for Club Challenger). */
+  depth2BlinkChance?: number;
+  /** When true (Lloyd 1500), disables blink on checks/captures/tactical swings and promotes back to Depth 3. */
+  strictQuietBlinkGate?: boolean;
   /** Optional opening guardrail ply limit (ply < limit forces full Depth 3 + tight tie-break window). */
   openingGuardrailPlies?: number;
   /** Tight root tie-breaking window (cp) used while ply < openingGuardrailPlies. */
   openingTieWindowCp?: number;
   /** Fail-soft alpha window margin (cp) used while ply < openingGuardrailPlies. */
   openingRootWindowMarginCp?: number;
-  /** Root tie-breaking window in centipawns (15 cp for Tournament Tactician, 60 cp for Club Challenger). */
+  /** Root tie-breaking window in centipawns (15 cp for Tournament Tactician, 25 cp for Lloyd, 60 cp for Club Challenger). */
   tieWindowCp: number;
   /** Fail-soft alpha window margin (strictly wider than tieWindowCp so candidates aren't clamped). */
   rootWindowMarginCp: number;
@@ -3194,16 +3262,22 @@ function searchClubEngineMove(
   const lastHistory =
     state.history.length > 0 ? state.history[state.history.length - 1] : null;
   const lastWasCapture = Boolean(lastHistory?.move.isCapture);
+  const lastWasCheck = Boolean(lastHistory?.move.isCheck);
   const filteredMateThreat = activePool.length < legal.length;
-  const isNonForcedMiddlegame =
-    !inCheck && !lastWasCapture && !filteredMateThreat && ply >= 6;
-  const maxSearchDepth =
+  const blinkChance = options.depth2BlinkChance ?? CLUB_SOFT_DEPTH2_BLINK_CHANCE;
+  const isNonForcedMiddlegame = options.strictQuietBlinkGate
+    ? !inCheck &&
+      !lastWasCapture &&
+      !lastWasCheck &&
+      !filteredMateThreat &&
+      ply >= 8
+    : !inCheck && !lastWasCapture && !filteredMateThreat && ply >= 6;
+  const blinkedToDepth2 =
     options.allowDepth2Blink &&
     !inOpeningGuardrail &&
     isNonForcedMiddlegame &&
-    Math.random() < CLUB_SOFT_DEPTH2_BLINK_CHANCE
-      ? 2
-      : 3;
+    Math.random() < blinkChance;
+  let maxSearchDepth = blinkedToDepth2 ? 2 : 3;
 
   // Root entry metadata with position key for exact repetition scoring
   interface RootEntry {
@@ -3363,6 +3437,26 @@ function searchClubEngineMove(
       completedBestMove = currentScores[0].move;
       // Re-order root entries for superior pruning at the next depth!
       rootEntries.sort((a, b) => b.lastCompletedScore - a.lastCompletedScore);
+
+      // Lloyd (1500) quiet-blink safety check: promote straight back to Depth 3
+      // if Depth 2 uncovers a forced mate, tactical capture/check, or high swing.
+      if (
+        depth === 2 &&
+        blinkedToDepth2 &&
+        options.strictQuietBlinkGate &&
+        currentScores.length > 0
+      ) {
+        const d2Top = currentScores[0];
+        const d2Second = currentScores[1];
+        const isMateLine =
+          d2Top.score >= SCORE_MATE - 100 || d2Top.score <= -(SCORE_MATE - 100);
+        const isTacticalMove = d2Top.move.isCapture || d2Top.move.isCheck;
+        const isHighSwing =
+          d2Second !== undefined && d2Top.score - d2Second.score >= 120;
+        if (isMateLine || isTacticalMove || isHighSwing) {
+          maxSearchDepth = 3;
+        }
+      }
     } else {
       // Discard the entire incomplete depth and return the previous completed depth
       break;
@@ -3492,10 +3586,36 @@ export function pickClubChallengerMove(
 }
 
 /**
- * Unified synchronous bot dispatcher keeping Curious Novice (450) and
- * Tactical Learner (850) completely untouched while routing Club Challenger (1200)
- * and Tournament Tactician (1650). Note: `strongest` runs asynchronously via
- * `pickStrongestMoveAsync` from `./strongestEngine`.
+ * **Lloyd (1500)** — Dedicated Unorthodox Creator Bot built on the existing
+ * clean fail-soft iterative-deepening 3-ply + quiescence search foundation.
+ * - Opening guardrail (ply < 8): full Depth 3 + tight 15 cp window if out of book.
+ * - Out of book (ply >= 8): tight-medium 25 cp candidate window with strict
+ *   piece-drop, forced-mate, and winning-repetition guards, plus a low ~12%
+ *   quiet-middlegame Depth-2 blink disabled on checks, captures, forced mates,
+ *   or high tactical swings.
+ */
+export function pickLloydMove(
+  state: ChessGameState,
+  positionCounts?: Readonly<Record<string, number>> | ReadonlyMap<string, number>,
+): ChessMove | null {
+  return searchClubEngineMove(state, positionCounts, {
+    allowDepth2Blink: true,
+    depth2BlinkChance: LLOYD_DEPTH2_BLINK_CHANCE,
+    strictQuietBlinkGate: true,
+    openingGuardrailPlies: CLUB_OPENING_GUARDRAIL_PLIES,
+    openingTieWindowCp: CLUB_TIE_WINDOW_CP,
+    openingRootWindowMarginCp: CLUB_ROOT_WINDOW_MARGIN_CP,
+    tieWindowCp: LLOYD_TIE_WINDOW_CP,
+    rootWindowMarginCp: LLOYD_ROOT_WINDOW_MARGIN_CP,
+    strictSafetyGuards: true,
+  });
+}
+
+/**
+ * Unified synchronous bot dispatcher keeping Curious Novice (450),
+ * Tactical Learner (850), Club Challenger (1200), and Tournament Tactician (1650)
+ * completely untouched while routing Lloyd (1500). Note: Club Regulars
+ * (`strongest`, `diego`, `richard`) run asynchronously via `pickStrongestMoveAsync`.
  */
 export function pickBotMove(
   state: ChessGameState,
@@ -3509,9 +3629,13 @@ export function pickBotMove(
       return pickTacticalLearnerMove(state);
     case 'club_challenger':
       return pickClubChallengerMove(state, positionCounts);
+    case 'lloyd':
+      return pickLloydMove(state, positionCounts);
     case 'tournament_tactician':
       return pickTournamentTacticianMove(state, positionCounts);
     case 'strongest':
+    case 'diego':
+    case 'richard':
       return null;
   }
 }
