@@ -3428,39 +3428,64 @@ function renderOpeningScene(
     ctx.restore();
   }
 
-  // 8. Hint From-Square & To-Square Highlight + Arrow
+  // 8. Hint From-Square & To-Square Highlight + Arrow (or origin-only Nudge ring in Step 1)
   if (op.hintRec && !isAnimating) {
     const vFrom = boardToView(op.hintRec.fromRow, op.hintRec.fromCol, flipped);
-    const vTo = boardToView(op.hintRec.toRow, op.hintRec.toCol, flipped);
     const fx = gridX + vFrom.vCol * tileSize;
     const fy = gridY + vFrom.vRow * tileSize;
-    const tx = gridX + vTo.vCol * tileSize;
-    const ty = gridY + vTo.vRow * tileSize;
 
-    ctx.save();
-    ctx.fillStyle = 'rgba(230, 184, 92, 0.22)';
-    ctx.fillRect(fx, fy, tileSize, tileSize);
-    ctx.strokeStyle = palette.hintStroke;
-    ctx.lineWidth = 3.5;
-    ctx.strokeRect(fx + 2.5, fy + 2.5, tileSize - 5, tileSize - 5);
+    if (op.hintRec.originOnly) {
+      const pulse = 0.5 + 0.5 * Math.sin(rc.time * 4.5);
+      const fromCenter = tileCenter(metrics, vFrom.vRow, vFrom.vCol);
+      ctx.save();
+      ctx.fillStyle = `rgba(230, 184, 92, ${0.18 + pulse * 0.14})`;
+      ctx.fillRect(fx, fy, tileSize, tileSize);
+      ctx.strokeStyle = palette.hintStroke;
+      ctx.lineWidth = 3.5 + pulse * 1.2;
+      ctx.strokeRect(fx + 2.5, fy + 2.5, tileSize - 5, tileSize - 5);
+      ctx.strokeStyle = palette.accentTeal;
+      ctx.globalAlpha = 0.58 + pulse * 0.36;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(
+        fromCenter.x,
+        fromCenter.y,
+        Math.max(4, tileSize * (0.39 + pulse * 0.045)),
+        0,
+        Math.PI * 2,
+      );
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      const vTo = boardToView(op.hintRec.toRow, op.hintRec.toCol, flipped);
+      const tx = gridX + vTo.vCol * tileSize;
+      const ty = gridY + vTo.vRow * tileSize;
 
-    ctx.fillStyle = palette.hintFill;
-    ctx.fillRect(tx, ty, tileSize, tileSize);
-    ctx.lineWidth = 4;
-    ctx.strokeRect(tx + 3, ty + 3, tileSize - 6, tileSize - 6);
-    ctx.restore();
+      ctx.save();
+      ctx.fillStyle = 'rgba(230, 184, 92, 0.22)';
+      ctx.fillRect(fx, fy, tileSize, tileSize);
+      ctx.strokeStyle = palette.hintStroke;
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(fx + 2.5, fy + 2.5, tileSize - 5, tileSize - 5);
 
-    const fromCenter = tileCenter(metrics, vFrom.vRow, vFrom.vCol);
-    const toCenter = tileCenter(metrics, vTo.vRow, vTo.vCol);
-    drawHintArrow(
-      ctx,
-      fromCenter.x,
-      fromCenter.y,
-      toCenter.x,
-      toCenter.y,
-      palette.hintStroke,
-      rc.time,
-    );
+      ctx.fillStyle = palette.hintFill;
+      ctx.fillRect(tx, ty, tileSize, tileSize);
+      ctx.lineWidth = 4;
+      ctx.strokeRect(tx + 3, ty + 3, tileSize - 6, tileSize - 6);
+      ctx.restore();
+
+      const fromCenter = tileCenter(metrics, vFrom.vRow, vFrom.vCol);
+      const toCenter = tileCenter(metrics, vTo.vRow, vTo.vCol);
+      drawHintArrow(
+        ctx,
+        fromCenter.x,
+        fromCenter.y,
+        toCenter.x,
+        toCenter.y,
+        palette.hintStroke,
+        rc.time,
+      );
+    }
   }
 
   // 9. Keyboard Cursor Outline

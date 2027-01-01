@@ -1360,9 +1360,57 @@ export const BOT_OPENING_BOOKS: Partial<Record<BotId, BotOpeningBook>> = {
         line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3'],
         choices: [{move: 'e5', weight: 100}],
       },
+      // Lemberger Countergambit follow-ups after 1. e4 d5 2. d4 dxe4 3. Nc3 e5
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'Nxe4'],
+        choices: [{move: 'Qxd4', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'Nxe4', 'Qxd4', 'Qxd4'],
+        choices: [{move: 'exd4', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'dxe5'],
+        choices: [{move: 'Qxd1+', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'dxe5', 'Qxd1+', 'Kxd1'],
+        choices: [{move: 'Nc6', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'dxe5', 'Qxd1+', 'Nxd1'],
+        choices: [{move: 'Nc6', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'd5'],
+        choices: [{move: 'Nf6', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'Nc3', 'e5', 'Nge2'],
+        choices: [{move: 'exd4', weight: 100}],
+      },
       {
         line: ['e4', 'd5', 'd4', 'dxe4', 'f3'],
         choices: [{move: 'e5', weight: 100}],
+      },
+      // Lemberger Countergambit follow-ups after 1. e4 d5 2. d4 dxe4 3. f3 e5
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'f3', 'e5', 'dxe5'],
+        choices: [{move: 'Qxd1+', weight: 100}],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'f3', 'e5', 'fxe4'],
+        choices: [
+          {move: 'exd4', weight: 70},
+          {move: 'Qh4+', weight: 30},
+        ],
+      },
+      {
+        line: ['e4', 'd5', 'd4', 'dxe4', 'f3', 'e5', 'Nc3'],
+        choices: [
+          {move: 'exd4', weight: 70},
+          {move: 'exf3', weight: 30},
+        ],
       },
       {
         line: ['e4', 'd5', 'e5'],

@@ -32,10 +32,12 @@ export type BotQuipEvent =
   | 'easterEggLloydKingsGambit'
   | 'easterEggLloydMuzio'
   | 'easterEggLloydBdgRasa'
+  | 'easterEggLloydLemberger'
   | 'botWin'
   | 'playerWin'
   | 'draw'
-  | 'undoBlocked';
+  | 'undoBlocked'
+  | 'hintBlocked';
 
 type BotQuipPools = Partial<Record<BotQuipEvent, ReadonlyArray<string>>>;
 
@@ -204,6 +206,11 @@ export const BOT_DIALOGUE: Record<BotId, BotQuipPools> = {
       'Touch-move on the boardwalk!',
       'Uh-uh—you let go of the piece, it stays.',
     ],
+    hintBlocked: [
+      'No hints on the boardwalk, kid—trust your own eyes.',
+      "Put the hint button away. You're playing Tony now.",
+      'Not at my table—figure it out over the board.',
+    ],
     botWin: [
       "That's the table, pal. Ready for a rematch?",
       'Checkmate. Better bring your A-game next time.',
@@ -343,6 +350,9 @@ export const BOT_DIALOGUE: Record<BotId, BotQuipPools> = {
     easterEggLloydMuzio: ['You can have the knight!'],
     easterEggLloydBdgRasa: [
       "You didn't think I'd leave the f-pawn at home just because I played 1. e4, did you?",
+    ],
+    easterEggLloydLemberger: [
+      "Trying to Blackmar-Diemer *me*? Good luck—here's the Lemberger!",
     ],
     botCapture: [
       "I'll take that—built the capture logic myself, after all.",

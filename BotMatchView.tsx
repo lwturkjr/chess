@@ -28,7 +28,6 @@ import {
   getBotProfile,
   isDeadDrawLike,
   pickBotMove,
-  suggestHintMove,
 } from './beginnerBot';
 import {BotQuipEvent, pickBotQuip} from './botDialogue';
 import {lookupOpeningBookMove, OPENING_BOOK_MAX_PLY} from './openingBook';
@@ -53,6 +52,7 @@ import {
   ChessMove,
   Color,
   computeMaterialBalance,
+  computePositionKey,
   createStandardGame,
   detectGameOver,
   findKingCoord,
@@ -213,6 +213,167 @@ function computeRichardVisualDelayMs(richardClockSec: number): number {
 
 function getBaseSan(san: string): string {
   return san.replace(/[+#!?]+$/g, '');
+}
+
+// --- BOT MATCH HINT SYSTEM (Per-Game Budget, 2-Step Reveal, FEN Cache & Tony Lock) ---
+const DEFAULT_MATCH_HINTS = 3;
+const HINT_SEARCH_BUDGET_MS = 550;
+const HINT_SEARCH_MAX_DEPTH = 5;
+const TONY_HINT_LOCK_TOOLTIP = "Tony doesn't allow hints on the boardwalk";
+const HINT_STEP2_TOOLTIP = 'Reveal destination & move (no extra hint used)';
+const HINT_SHOWN_TOOLTIP =
+  'Move already shown for this position (no extra hint used)';
+
+interface CachedBotHint {
+  cacheKey: string;
+  move: ChessMove;
+  evalScore: number | null;
+  cue: string;
+  revealText: string;
+}
+
+interface ActiveBotHintState {
+  cacheKey: string;
+  step: 1 | 2;
+  move: ChessMove;
+  cue: string;
+  revealText: string;
+}
+
+function buildHintCacheKey(state: ChessGameState): string {
+  const fenKey = computePositionKey(state);
+  const currentCount = state.positionCounts[fenKey] ?? 1;
+  let repeatedEntries = 0;
+  const values = Object.values(state.positionCounts);
+  for (let i = 0; i < values.length; i++) {
+    if (values[i] >= 2) repeatedEntries += 1;
+  }
+  return `${fenKey}|c${currentCount}|r${repeatedEntries}`;
+}
+
+function classifyBotHintCue(
+  state: ChessGameState,
+  move: ChessMove,
+  evalScore: number | null,
+): string {
+  if (move.isCheckmate || (evalScore !== null && evalScore >= 19800)) {
+    return 'Look for a forcing check or mate';
+  }
+  if (move.isCheck) {
+    return 'King safety — check';
+  }
+  if (move.isCastle) {
+    return 'Consider King safety';
+  }
+  if (isColorInCheck(state.board, state.turn) && move.pieceType === 'king') {
+    return 'Get your King to safety';
+  }
+  if (move.promotion) {
+    return 'Look for a pawn breakthrough';
+  }
+  if (move.isCapture) {
+    return 'Look for a tactical capture';
+  }
+  const backRow = state.turn === 'white' ? 7 : 0;
+  if (
+    state.history.length < 16 &&
+    (move.pieceType === 'knight' || move.pieceType === 'bishop') &&
+    move.fromRow === backRow
+  ) {
+    return 'Develop & centralize';
+  }
+  if (move.pieceType === 'pawn') {
+    return 'Active pawn play';
+  }
+  return 'Improve this piece';
+}
+
+function formatBotHintReveal(
+  move: ChessMove,
+  evalScore: number | null,
+): string {
+  if (move.isCheckmate) {
+    return `Hint: ${move.san} (Mate in 1)`;
+  }
+  if (evalScore !== null && evalScore >= 19800) {
+    return `Hint: ${move.san} (Forced mate)`;
+  }
+  return `Hint: ${move.san}`;
+}
+
+function allowsImmediateMateInOne(
+  state: ChessGameState,
+  move: ChessMove,
+): boolean {
+  const after = applyMove(state, move);
+  const oppMoves = getLegalMovesForState(after, after.turn);
+  for (let i = 0; i < oppMoves.length; i++) {
+    if (oppMoves[i].isCheckmate) return true;
+  }
+  return false;
+}
+
+async function evaluateBotMatchHintAsync(
+  state: ChessGameState,
+  isCancelled: () => boolean,
+): Promise<{move: ChessMove; evalScore: number | null} | null> {
+  if (isCancelled()) return null;
+  const legal = getLegalMovesForState(state, state.turn);
+  if (legal.length === 0) return null;
+  if (legal.length === 1) {
+    return {move: legal[0], evalScore: null};
+  }
+  const mateIn1 = legal.find((m) => m.isCheckmate);
+  if (mateIn1) {
+    return {move: mateIn1, evalScore: 20000};
+  }
+
+  let latestScore: number | null = null;
+  const candidate = await pickStrongestMoveAsync(state, state.positionCounts, {
+    isCancelled,
+    onDepthComplete: (_depth, _best, score) => {
+      latestScore = score;
+    },
+    timeBudgetMs: HINT_SEARCH_BUDGET_MS,
+    maxDepth: HINT_SEARCH_MAX_DEPTH,
+    candidateWindowCp: 0,
+  });
+  if (isCancelled() || !candidate) return null;
+
+  const verifiedLegal = legal.find((m) => m.uci === candidate.uci) ?? null;
+  if (!verifiedLegal) return null;
+
+  // Extra sanity guard: avoid recommending an immediate mate-in-1 blunder
+  // when at least one safer legal alternative exists.
+  if (
+    !verifiedLegal.isCheckmate &&
+    !verifiedLegal.isStalemate &&
+    allowsImmediateMateInOne(state, verifiedLegal)
+  ) {
+    const safer = legal.filter(
+      (m) =>
+        m.uci !== verifiedLegal.uci &&
+        (m.isCheckmate || m.isStalemate || !allowsImmediateMateInOne(state, m)),
+    );
+    if (safer.length > 0) {
+      safer.sort((a, b) => {
+        const scoreA =
+          (a.isCheckmate ? 1000 : 0) +
+          (a.isCheck ? 40 : 0) +
+          (a.isCapture ? 25 : 0) +
+          (a.isCastle ? 15 : 0);
+        const scoreB =
+          (b.isCheckmate ? 1000 : 0) +
+          (b.isCheck ? 40 : 0) +
+          (b.isCapture ? 25 : 0) +
+          (b.isCastle ? 15 : 0);
+        return scoreB - scoreA;
+      });
+      return {move: safer[0], evalScore: latestScore};
+    }
+  }
+
+  return {move: verifiedLegal, evalScore: latestScore};
 }
 
 function DigitalClockBadge({
@@ -671,7 +832,10 @@ export default function BotMatchView({
   );
   const [isBotThinking, setIsBotThinking] = useState(false);
   const [thinkingDepth, setThinkingDepth] = useState<number | null>(null);
-  const [hintMessage, setHintMessage] = useState<string | null>(null);
+  const [hintBudget, setHintBudget] = useState<number>(DEFAULT_MATCH_HINTS);
+  const [hintsUsed, setHintsUsed] = useState<number>(0);
+  const [isHintComputing, setIsHintComputing] = useState<boolean>(false);
+  const [activeHint, setActiveHint] = useState<ActiveBotHintState | null>(null);
   const [gameOver, setGameOver] = useState<GameOverInfo | null>(null);
   const [showResignConfirm, setShowResignConfirm] = useState(false);
   const [pendingBotDrawOffer, setPendingBotDrawOffer] = useState(false);
@@ -751,6 +915,7 @@ export default function BotMatchView({
   const lloydKingsGambitEggFiredRef = useRef<boolean>(false);
   const lloydMuzioEggFiredRef = useRef<boolean>(false);
   const lloydBdgRasaEggFiredRef = useRef<boolean>(false);
+  const lloydLembergerEggFiredRef = useRef<boolean>(false);
 
   // Richard (1950) ONLY: clock-based time scramble & simple delay clock refs
   const richardTimeScrambleFiredRef = useRef<boolean>(false);
@@ -778,6 +943,19 @@ export default function BotMatchView({
   const botTimerRef = useRef<number | null>(null);
   const searchGenRef = useRef(0);
   const resultRecordedRef = useRef(false);
+
+  // Per-game hint system refs (read-only engine reuse + cancellation + FEN cache)
+  const hintBudgetRef = useRef<number>(hintBudget);
+  hintBudgetRef.current = hintBudget;
+  const hintsUsedRef = useRef<number>(hintsUsed);
+  hintsUsedRef.current = hintsUsed;
+  const activeHintRef = useRef<ActiveBotHintState | null>(activeHint);
+  activeHintRef.current = activeHint;
+  const isHintComputingRef = useRef<boolean>(isHintComputing);
+  isHintComputingRef.current = isHintComputing;
+  const hintCacheRef = useRef<Map<string, CachedBotHint>>(new Map());
+  const hintGenRef = useRef(0);
+  const hintStartTimerRef = useRef<number | null>(null);
 
   // Per-ply clean evaluation history (bot's perspective) & draw offer tracking
   const evalHistoryRef = useRef<number[]>([
@@ -889,6 +1067,23 @@ export default function BotMatchView({
     time: 0,
   });
 
+  const cancelHintSearch = useCallback(() => {
+    hintGenRef.current += 1;
+    if (hintStartTimerRef.current !== null) {
+      window.clearTimeout(hintStartTimerRef.current);
+      hintStartTimerRef.current = null;
+    }
+    isHintComputingRef.current = false;
+    setIsHintComputing(false);
+  }, []);
+
+  const clearActiveHintOverlay = useCallback(() => {
+    cancelHintSearch();
+    simRef.current.hintRec = null;
+    activeHintRef.current = null;
+    setActiveHint(null);
+  }, [cancelHintSearch]);
+
   const cancelBotTimer = useCallback(() => {
     searchGenRef.current += 1;
     if (botTimerRef.current !== null) {
@@ -900,6 +1095,7 @@ export default function BotMatchView({
   }, []);
 
   useEffect(() => cancelBotTimer, [cancelBotTimer]);
+  useEffect(() => cancelHintSearch, [cancelHintSearch]);
 
   const clearQuipTimer = useCallback(() => {
     if (quipFadeTimerRef.current !== null) {
@@ -927,6 +1123,25 @@ export default function BotMatchView({
         const line =
           options?.forcedLine ??
           pickBotQuip(currentBotId, 'undoBlocked', lastQuipLineRef.current);
+        if (!line) return false;
+        lastQuipLineRef.current = line;
+        clearQuipTimer();
+        setActiveQuip({text: line, tone: 'blocked', visible: true});
+        quipFadeTimerRef.current = window.setTimeout(() => {
+          quipFadeTimerRef.current = null;
+          setActiveQuip((prev) =>
+            prev && prev.tone === 'blocked' ? {...prev, visible: false} : prev,
+          );
+        }, 4500);
+        return true;
+      }
+
+      if (event === 'hintBlocked') {
+        if (currentBotId !== 'strongest') return false;
+        if (!enabled) return false;
+        const line =
+          options?.forcedLine ??
+          pickBotQuip(currentBotId, 'hintBlocked', lastQuipLineRef.current);
         if (!line) return false;
         lastQuipLineRef.current = line;
         clearQuipTimer();
@@ -1003,7 +1218,8 @@ export default function BotMatchView({
         event === 'easterEggLloydThreePawns' ||
         event === 'easterEggLloydKingsGambit' ||
         event === 'easterEggLloydMuzio' ||
-        event === 'easterEggLloydBdgRasa'
+        event === 'easterEggLloydBdgRasa' ||
+        event === 'easterEggLloydLemberger'
       ) {
         if (!enabled) return false;
         const line =
@@ -1024,7 +1240,8 @@ export default function BotMatchView({
           event === 'easterEggLloydThreePawns' ||
           event === 'easterEggLloydKingsGambit' ||
           event === 'easterEggLloydMuzio' ||
-          event === 'easterEggLloydBdgRasa'
+          event === 'easterEggLloydBdgRasa' ||
+          event === 'easterEggLloydLemberger'
         ) {
           lastQuipPlyRef.current =
             options?.ply ?? chessStateRef.current.history.length;
@@ -1080,12 +1297,17 @@ export default function BotMatchView({
     lloydKingsGambitEggFiredRef.current = false;
     lloydMuzioEggFiredRef.current = false;
     lloydBdgRasaEggFiredRef.current = false;
+    lloydLembergerEggFiredRef.current = false;
   }, []);
 
-  // Ensure per-match personality flags also reset cleanly if botId switches without remounting
+  // Ensure per-match personality flags and hint budget/cache also reset cleanly if botId switches without remounting
   useEffect(() => {
     resetPersonalityRefs();
-  }, [botId, resetPersonalityRefs]);
+    clearActiveHintOverlay();
+    hintCacheRef.current.clear();
+    hintsUsedRef.current = 0;
+    setHintsUsed(0);
+  }, [botId, resetPersonalityRefs, clearActiveHintOverlay]);
 
   // Fire initial matchStart quip once when Bot Match mounts
   useEffect(() => {
@@ -1276,6 +1498,7 @@ export default function BotMatchView({
   const finishMatch = useCallback(
     (info: GameOverInfo, options?: {endQuipEvent?: BotQuipEvent}) => {
       cancelBotTimer();
+      clearActiveHintOverlay();
       dismissBotDrawOffer();
       dismissDiegoNudge();
       clearDrawDeclineToast();
@@ -1319,6 +1542,7 @@ export default function BotMatchView({
       botStats.losses,
       botStats.wins,
       cancelBotTimer,
+      clearActiveHintOverlay,
       clearDrawDeclineToast,
       dismissBotDrawOffer,
       dismissDiegoNudge,
@@ -1484,8 +1708,7 @@ export default function BotMatchView({
       sim.pointerDownOnPiece = false;
       sim.selectedSquare = null;
       sim.selectedMoves = [];
-      sim.hintRec = null;
-      setHintMessage(null);
+      clearActiveHintOverlay();
       setShowResignConfirm(false);
 
       // If the player plays a move while a bot draw offer is open, treat as implicit decline
@@ -1856,6 +2079,24 @@ export default function BotMatchView({
                 priorityQuipFired = true;
               }
             }
+            // Lloyd Lemberger Countergambit: 1. e4 d5 2. d4 dxe4 3. Nc3/f3 e5
+            if (
+              !priorityQuipFired &&
+              !lloydLembergerEggFiredRef.current &&
+              move.color === 'black' &&
+              moveBaseSan === 'e5' &&
+              priorBaseHistory.length === 5 &&
+              priorBaseHistory[0] === 'e4' &&
+              priorBaseHistory[1] === 'd5' &&
+              priorBaseHistory[2] === 'd4' &&
+              priorBaseHistory[3] === 'dxe4' &&
+              (priorBaseHistory[4] === 'Nc3' ||
+                priorBaseHistory[4] === 'f3')
+            ) {
+              lloydLembergerEggFiredRef.current = true;
+              triggerBotQuip('easterEggLloydLemberger', {ply: nextPly});
+              priorityQuipFired = true;
+            }
           }
         }
 
@@ -1923,6 +2164,7 @@ export default function BotMatchView({
       };
     },
     [
+      clearActiveHintOverlay,
       declineBotDrawOffer,
       finishMatch,
       recordClockSnapshot,
@@ -2438,7 +2680,10 @@ export default function BotMatchView({
       setShowMobilePgnPreview(false);
       setPgnCopyStatus('idle');
       setPgnDownloadSaved(false);
-      setHintMessage(null);
+      clearActiveHintOverlay();
+      hintCacheRef.current.clear();
+      hintsUsedRef.current = 0;
+      setHintsUsed(0);
       resetDrawTracking(fresh, nextColor);
       resetPersonalityRefs();
       dismissDiegoNudge();
@@ -2481,6 +2726,7 @@ export default function BotMatchView({
     },
     [
       cancelBotTimer,
+      clearActiveHintOverlay,
       dismissDiegoNudge,
       resetDrawTracking,
       resetPersonalityRefs,
@@ -2503,7 +2749,7 @@ export default function BotMatchView({
     sim.moveAnim = null;
     sim.pendingAfterMove = null;
     setPendingPromo(null);
-    setHintMessage(null);
+    clearActiveHintOverlay();
     setShowResignConfirm(false);
     dismissBotDrawOffer();
     dismissDiegoNudge();
@@ -2636,6 +2882,7 @@ export default function BotMatchView({
     gameAudio.playConfirmSelect();
   }, [
     cancelBotTimer,
+    clearActiveHintOverlay,
     clearDrawDeclineToast,
     dismissBotDrawOffer,
     dismissDiegoNudge,
@@ -2691,7 +2938,7 @@ export default function BotMatchView({
     sim.moveAnim = null;
     sim.pendingAfterMove = null;
     setPendingPromo(null);
-    setHintMessage(null);
+    clearActiveHintOverlay();
     dismissDiegoNudge();
     diegoNudgeCheckedPlyRef.current = -1;
     diegoPlayOnApprovedPlyRef.current = -1;
@@ -2700,7 +2947,7 @@ export default function BotMatchView({
     setChessState(rebuilt);
     syncVisualsFromState(rebuilt, true);
     gameAudio.playConfirmSelect();
-  }, [cancelBotTimer, dismissDiegoNudge, syncVisualsFromState]);
+  }, [cancelBotTimer, clearActiveHintOverlay, dismissDiegoNudge, syncVisualsFromState]);
 
   // Diego "Play on": dismisses nudge, starts 4-ply cooldown, and launches Diego's 1950 reply
   const handleDiegoPlayOn = useCallback(() => {
@@ -2715,41 +2962,199 @@ export default function BotMatchView({
     setDiegoResumeSeq((n) => n + 1);
   }, [dismissDiegoNudge, triggerBotQuip]);
 
+  const handleToggleHintBudget = useCallback(() => {
+    if (botIdRef.current === 'strongest') return;
+    gameAudio.playCrispClick();
+    cancelHintSearch();
+    const nextBudget =
+      hintBudgetRef.current === 0 ? DEFAULT_MATCH_HINTS : 0;
+    hintBudgetRef.current = nextBudget;
+    setHintBudget(nextBudget);
+    if (nextBudget === 0) {
+      simRef.current.hintRec = null;
+      activeHintRef.current = null;
+      setActiveHint(null);
+    }
+  }, [cancelHintSearch]);
+
   const handleHint = useCallback(() => {
+    // Tony (1950) Boardwalk Lock: clicking the muted "No Hints" button triggers a quip (respecting mute toggle)
+    if (botIdRef.current === 'strongest') {
+      gameAudio.playErrorBuzz();
+      triggerBotQuip('hintBlocked');
+      return;
+    }
     if (
       gameOverRef.current ||
       isBotThinking ||
       pendingPromo ||
+      isBlockingRef.current ||
+      isHintComputingRef.current ||
       chessStateRef.current.turn !== playerColorRef.current
     ) {
       return;
     }
-    const suggestion = suggestHintMove(
-      chessStateRef.current,
-      chessStateRef.current.positionCounts,
-    );
-    if (!suggestion) {
-      gameAudio.playErrorBuzz();
+
+    const curState = chessStateRef.current;
+    const cacheKey = buildHintCacheKey(curState);
+    const cached = hintCacheRef.current.get(cacheKey);
+    const sim = simRef.current;
+
+    // 1. Per-FEN Cache hit: toggle Step 1 -> Step 2 (or stay on Step 2) with NO extra charge & NO re-search
+    if (cached) {
+      const currentShowing = activeHintRef.current;
+      if (currentShowing && currentShowing.cacheKey === cacheKey) {
+        // Step 1 -> Step 2 (or stay on Step 2)
+        const revealState: ActiveBotHintState = {
+          cacheKey,
+          step: 2,
+          move: cached.move,
+          cue: cached.cue,
+          revealText: cached.revealText,
+        };
+        sim.hintRec = {
+          fromRow: cached.move.fromRow,
+          fromCol: cached.move.fromCol,
+          toRow: cached.move.toRow,
+          toCol: cached.move.toCol,
+          uci: cached.move.uci,
+          san: cached.move.san,
+          message: cached.revealText,
+          originOnly: false,
+        };
+        sim.selectedSquare = {
+          row: cached.move.fromRow,
+          col: cached.move.fromCol,
+        };
+        sim.selectedMoves = sim.allLegal.filter(
+          (m) =>
+            m.fromRow === cached.move.fromRow &&
+            m.fromCol === cached.move.fromCol,
+        );
+        activeHintRef.current = revealState;
+        setActiveHint(revealState);
+        if (currentShowing.step === 1) {
+          gameAudio.playConfirmSelect();
+        }
+        return;
+      }
+
+      // Previously cached for this FEN in this match (e.g., returned via Undo): re-show Step 1 cleanly with zero extra charge
+      const nudgeState: ActiveBotHintState = {
+        cacheKey,
+        step: 1,
+        move: cached.move,
+        cue: cached.cue,
+        revealText: cached.revealText,
+      };
+      sim.selectedSquare = null;
+      sim.selectedMoves = [];
+      sim.hintRec = {
+        fromRow: cached.move.fromRow,
+        fromCol: cached.move.fromCol,
+        toRow: cached.move.toRow,
+        toCol: cached.move.toCol,
+        uci: cached.move.uci,
+        san: cached.move.san,
+        message: cached.cue,
+        originOnly: true,
+      };
+      activeHintRef.current = nudgeState;
+      setActiveHint(nudgeState);
+      gameAudio.playConfirmSelect();
       return;
     }
-    const {move, message} = suggestion;
-    const sim = simRef.current;
-    sim.hintRec = {
-      fromRow: move.fromRow,
-      fromCol: move.fromCol,
-      toRow: move.toRow,
-      toCol: move.toCol,
-      uci: move.uci,
-      san: move.san,
-      message,
-    };
-    sim.selectedSquare = {row: move.fromRow, col: move.fromCol};
-    sim.selectedMoves = sim.allLegal.filter(
-      (m) => m.fromRow === move.fromRow && m.fromCol === move.fromCol,
-    );
-    setHintMessage(message);
-    gameAudio.playConfirmSelect();
-  }, [isBotThinking, pendingPromo]);
+
+    // 2. Enforce per-game hint budget before running a new tactical search
+    if (Math.max(0, hintBudgetRef.current - hintsUsedRef.current) <= 0) {
+      return;
+    }
+
+    // 3. Async hints-only tactical evaluation reusing strongestEngine.ts (read-only)
+    const gen = ++hintGenRef.current;
+    if (hintStartTimerRef.current !== null) {
+      window.clearTimeout(hintStartTimerRef.current);
+      hintStartTimerRef.current = null;
+    }
+    const isStale = () =>
+      gen !== hintGenRef.current ||
+      Boolean(gameOverRef.current) ||
+      chessStateRef.current !== curState ||
+      chessStateRef.current.turn !== playerColorRef.current ||
+      botIdRef.current === 'strongest' ||
+      hintBudgetRef.current <= 0;
+
+    isHintComputingRef.current = true;
+    setIsHintComputing(true);
+
+    hintStartTimerRef.current = window.setTimeout(() => {
+      hintStartTimerRef.current = null;
+      if (isStale()) {
+        if (gen === hintGenRef.current) {
+          isHintComputingRef.current = false;
+          setIsHintComputing(false);
+        }
+        return;
+      }
+
+      void evaluateBotMatchHintAsync(curState, isStale).then((res) => {
+        if (isStale()) {
+          if (gen === hintGenRef.current) {
+            isHintComputingRef.current = false;
+            setIsHintComputing(false);
+          }
+          return;
+        }
+        isHintComputingRef.current = false;
+        setIsHintComputing(false);
+
+        if (!res) {
+          gameAudio.playErrorBuzz();
+          return;
+        }
+
+        const cue = classifyBotHintCue(curState, res.move, res.evalScore);
+        const revealText = formatBotHintReveal(res.move, res.evalScore);
+        const entry: CachedBotHint = {
+          cacheKey,
+          move: res.move,
+          evalScore: res.evalScore,
+          cue,
+          revealText,
+        };
+        hintCacheRef.current.set(cacheKey, entry);
+
+        // Deduct 1 hint strictly AFTER a valid move is returned and cached
+        const nextUsed = hintsUsedRef.current + 1;
+        hintsUsedRef.current = nextUsed;
+        setHintsUsed(nextUsed);
+
+        // Enter Step 1 (Nudge): highlight ONLY the origin square/piece (NO destination highlight & NO arrow!)
+        const nudgeState: ActiveBotHintState = {
+          cacheKey,
+          step: 1,
+          move: res.move,
+          cue,
+          revealText,
+        };
+        simRef.current.selectedSquare = null;
+        simRef.current.selectedMoves = [];
+        simRef.current.hintRec = {
+          fromRow: res.move.fromRow,
+          fromCol: res.move.fromCol,
+          toRow: res.move.toRow,
+          toCol: res.move.toCol,
+          uci: res.move.uci,
+          san: res.move.san,
+          message: cue,
+          originOnly: true,
+        };
+        activeHintRef.current = nudgeState;
+        setActiveHint(nudgeState);
+        gameAudio.playConfirmSelect();
+      });
+    }, 0);
+  }, [isBotThinking, pendingPromo, triggerBotQuip]);
 
   const executePlayerAttempt = useCallback(
     (
@@ -3330,6 +3735,13 @@ export default function BotMatchView({
       }
       if (key === 'h') {
         e.preventDefault();
+        if (
+          botIdRef.current === 'strongest' ||
+          isBlockingRef.current ||
+          chessStateRef.current.turn !== playerColorRef.current
+        ) {
+          return;
+        }
         handleHint();
         return;
       }
@@ -3584,6 +3996,66 @@ export default function BotMatchView({
     (chessState.turn === playerColor
       ? chessState.history.length >= 2
       : chessState.history.length >= 1);
+
+  const hintsAllowed = !isTony;
+  const hintsRemaining = hintsAllowed
+    ? Math.max(0, hintBudget - hintsUsed)
+    : 0;
+  const currentHintCacheKey = useMemo(
+    () => buildHintCacheKey(chessState),
+    [chessState],
+  );
+  const currentActiveHint =
+    hintsAllowed &&
+    activeHint &&
+    activeHint.cacheKey === currentHintCacheKey
+      ? activeHint
+      : null;
+  const isHintStep1 = currentActiveHint?.step === 1;
+  const isHintStep2 = currentActiveHint?.step === 2;
+  const isHintExhausted =
+    hintsAllowed && hintsRemaining <= 0 && !isHintStep1 && !isHintStep2;
+  const isHintButtonDisabled = isTony
+    ? false
+    : isHintComputing ||
+      isBotThinking ||
+      Boolean(gameOver) ||
+      Boolean(pendingPromo) ||
+      chessState.turn !== playerColor ||
+      isHintExhausted;
+  const hintButtonLabel = isTony
+    ? 'No Hints'
+    : isHintComputing
+      ? 'Thinking…'
+      : isHintStep1
+        ? 'Show Move'
+        : isHintStep2
+          ? `Shown (${hintsRemaining})`
+          : `Hint (${hintsRemaining})`;
+  const hintButtonTooltip = isTony
+    ? TONY_HINT_LOCK_TOOLTIP
+    : isHintStep1
+      ? HINT_STEP2_TOOLTIP
+      : isHintStep2
+        ? HINT_SHOWN_TOOLTIP
+        : isHintExhausted
+          ? hintBudget === 0
+            ? '0-hint challenge active'
+            : 'No hints remaining for this match'
+          : `Show hint (${hintsRemaining} left)`;
+  const hintLineText = isTony
+    ? "Tony doesn't allow hints on the boardwalk"
+    : isHintComputing
+      ? 'Analyzing position…'
+      : isHintStep1 && currentActiveHint
+        ? currentActiveHint.cue
+        : isHintStep2 && currentActiveHint
+          ? currentActiveHint.revealText
+          : hintBudget === 0
+            ? '0-hint challenge'
+            : hintsRemaining === 0
+              ? 'No hints left'
+              : `${hintsRemaining}/${hintBudget} hints left`;
 
   const playerDrawCooldownPliesLeft = Math.max(
     0,
@@ -4343,12 +4815,64 @@ export default function BotMatchView({
             </div>
           </div>
 
-          {/* Hint Banner (when active) */}
-          {hintMessage && (
-            <div className="rounded-xl bg-[#302A1D] border border-[#E6B85C]/55 px-3 py-2 text-xs text-[#FCE8BA] leading-snug shrink-0">
-              {hintMessage}
+          {/* Fixed-Height Hint Status Line + Optional 0-Hint Challenge Toggle (zero layout shift) */}
+          <div
+            data-testid="bot-hint-status-bar"
+            className={`h-[40px] rounded-xl border px-2.5 flex items-center justify-between gap-2 shrink-0 min-w-0 transition-colors ${
+              isHintStep1
+                ? 'bg-[#302A1D] border-[#E6B85C]/60 text-[#FCE8BA]'
+                : isHintStep2
+                  ? 'bg-[#1B332F] border-[#4AB3A6]/60 text-[#D4F8F2]'
+                  : isHintComputing
+                    ? 'bg-[#253042] border-[#6E9CE8]/50 text-[#CFE2FC]'
+                    : 'bg-[#161E24] border-white/10 text-[#9EB0BE]'
+            }`}>
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              {isHintStep1 && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#E6B85C]/25 border border-[#E6B85C]/50 text-[9px] font-bold uppercase tracking-wider text-[#FCE6B0]">
+                  1/2
+                </span>
+              )}
+              {isHintStep2 && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#4AB3A6]/25 border border-[#4AB3A6]/50 text-[9px] font-bold uppercase tracking-wider text-[#9CF2E6]">
+                  2/2
+                </span>
+              )}
+              {isTony && <LockIcon size={12} className="text-[#E6B85C] shrink-0" />}
+              <span
+                className={`text-[11px] leading-none truncate ${
+                  isHintStep1 || isHintStep2
+                    ? 'font-semibold'
+                    : 'font-medium'
+                }`}>
+                {hintLineText}
+              </span>
             </div>
-          )}
+            {hintsAllowed && (
+              <button
+                type="button"
+                onClick={handleToggleHintBudget}
+                aria-pressed={hintBudget === 0}
+                aria-label={
+                  hintBudget === 0
+                    ? 'Switch back to 3 hints per game'
+                    : 'Enable 0-hint challenge mode'
+                }
+                title={
+                  hintBudget === 0
+                    ? '0-hint challenge ON — click for 3 Hints'
+                    : 'Switch to 0-hint challenge mode'
+                }
+                data-testid="bot-hint-budget-toggle"
+                className={`relative shrink-0 h-7 px-2 rounded-lg border text-[10px] font-mono-num font-bold whitespace-nowrap flex items-center transition-colors before:absolute before:-inset-2 before:content-[''] ${
+                  hintBudget === 0
+                    ? 'bg-[#3B2A1E] border-[#E6B85C]/60 text-[#FCE2A6]'
+                    : 'bg-[#202B33] hover:bg-[#2A3842] border-white/15 text-[#CBD8E2]'
+                }`}>
+                {hintBudget === 0 ? '0 Hints' : '3 Hints'}
+              </button>
+            )}
+          </div>
 
           {/* Scrollable Move Log */}
           <div className="flex-1 min-h-0 rounded-xl bg-[#151C22] border border-white/10 p-2.5 flex flex-col gap-1.5 overflow-hidden">
@@ -4563,10 +5087,31 @@ export default function BotMatchView({
             <button
               type="button"
               onClick={handleHint}
-              disabled={isBotThinking || Boolean(gameOver)}
-              className="min-h-[44px] px-3 rounded-xl bg-[#2E7D73] hover:bg-[#389488] disabled:opacity-50 text-white border border-[#96DCD2]/40 text-xs font-bold flex items-center justify-center gap-1.5 transition-all">
-              <Sparkles size={14} />
-              <span>Hint {!showTouchControls && '[H]'}</span>
+              disabled={isHintButtonDisabled}
+              aria-disabled={isTony ? 'true' : undefined}
+              aria-label={hintButtonTooltip}
+              title={hintButtonTooltip}
+              data-testid="bot-hint-button"
+              className={`min-h-[44px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all ${
+                isTony
+                  ? 'bg-[#20262B] hover:bg-[#283037] text-[#A9B4BD] border-[#E6B85C]/35 cursor-pointer'
+                  : isHintStep1
+                    ? 'bg-[#E0A43B] hover:bg-[#EBB24C] text-[#18130B] border-[#FCE2A8]/70'
+                    : isHintStep2
+                      ? 'bg-[#233230] hover:bg-[#2B3E3B] text-[#B7DDD6] border-[#4AB3A6]/40'
+                      : isHintExhausted
+                        ? 'bg-[#1F272C]/70 text-[#7E8D96] border-white/10 cursor-not-allowed'
+                        : 'bg-[#2E7D73] hover:bg-[#389488] disabled:opacity-50 text-white border-[#96DCD2]/40'
+              }`}>
+              {isTony ? (
+                <LockIcon size={13} className="text-[#E6B85C]" />
+              ) : (
+                <Sparkles size={14} className="shrink-0" />
+              )}
+              <span>
+                {hintButtonLabel}
+                {!isTony && !isHintComputing && !showTouchControls ? ' [H]' : ''}
+              </span>
             </button>
 
             <button
@@ -4683,11 +5228,62 @@ export default function BotMatchView({
             </div>
           </div>
         )}
-        {hintMessage && (
-          <div className="px-2.5 py-1 bg-[#302A1D] border-b border-[#E6B85C]/45 text-[11px] text-[#FCE8BA] truncate">
-            {hintMessage}
+        {/* Fixed-Height Mobile Hint Status Line + Optional 0-Hint Challenge Toggle (zero layout shift) */}
+        <div
+          data-testid="bot-hint-status-bar-mobile"
+          className={`h-[34px] [@media(max-height:450px)]:h-[28px] px-2.5 border-b flex items-center justify-between gap-2 shrink-0 min-w-0 transition-colors ${
+            isHintStep1
+              ? 'bg-[#302A1D] border-[#E6B85C]/50 text-[#FCE8BA]'
+              : isHintStep2
+                ? 'bg-[#1B332F] border-[#4AB3A6]/50 text-[#D4F8F2]'
+                : isHintComputing
+                  ? 'bg-[#253042] border-[#6E9CE8]/45 text-[#CFE2FC]'
+                  : 'bg-[#151C22] border-white/8 text-[#9EB0BE]'
+          }`}>
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {isHintStep1 && (
+              <span className="shrink-0 px-1 py-0.5 rounded bg-[#E6B85C]/25 border border-[#E6B85C]/50 text-[8.5px] font-bold uppercase tracking-wider text-[#FCE6B0]">
+                1/2
+              </span>
+            )}
+            {isHintStep2 && (
+              <span className="shrink-0 px-1 py-0.5 rounded bg-[#4AB3A6]/25 border border-[#4AB3A6]/50 text-[8.5px] font-bold uppercase tracking-wider text-[#9CF2E6]">
+                2/2
+              </span>
+            )}
+            {isTony && <LockIcon size={11} className="text-[#E6B85C] shrink-0" />}
+            <span
+              className={`text-[10.5px] leading-none truncate ${
+                isHintStep1 || isHintStep2 ? 'font-semibold' : 'font-medium'
+              }`}>
+              {hintLineText}
+            </span>
           </div>
-        )}
+          {hintsAllowed && (
+            <button
+              type="button"
+              onClick={handleToggleHintBudget}
+              aria-pressed={hintBudget === 0}
+              aria-label={
+                hintBudget === 0
+                  ? 'Switch back to 3 hints per game'
+                  : 'Enable 0-hint challenge mode'
+              }
+              title={
+                hintBudget === 0
+                  ? '0-hint challenge ON — tap for 3 Hints'
+                  : 'Switch to 0-hint challenge mode'
+              }
+              data-testid="bot-hint-budget-toggle-mobile"
+              className={`relative shrink-0 min-h-[26px] px-2 rounded-md border text-[10px] font-mono-num font-bold whitespace-nowrap flex items-center transition-colors before:absolute before:-inset-y-2.5 before:-inset-x-1.5 before:content-[''] ${
+                hintBudget === 0
+                  ? 'bg-[#3B2A1E] border-[#E6B85C]/60 text-[#FCE2A6]'
+                  : 'bg-[#202B33] active:bg-[#2A3842] border-white/15 text-[#CBD8E2]'
+              }`}>
+              {hintBudget === 0 ? '0 Hints' : '3 Hints'}
+            </button>
+          )}
+        </div>
         {showResignConfirm && (
           <div className="px-2.5 py-1.5 bg-[#2E1E1D] border-b border-[#E57F6C]/55 flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-[#FFE0DA] truncate">
@@ -4887,10 +5483,28 @@ export default function BotMatchView({
           <button
             type="button"
             onClick={handleHint}
-            disabled={isBotThinking || Boolean(gameOver)}
-            className="col-span-2 [@media(max-height:450px)]:col-span-1 min-h-[44px] px-1.5 rounded-xl bg-[#2E7D73] disabled:opacity-50 text-white border border-[#96DCD2]/40 text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap">
-            <Sparkles size={14} />
-            <span>Hint</span>
+            disabled={isHintButtonDisabled}
+            aria-disabled={isTony ? 'true' : undefined}
+            aria-label={hintButtonTooltip}
+            title={hintButtonTooltip}
+            data-testid="bot-hint-button-mobile"
+            className={`col-span-2 [@media(max-height:450px)]:col-span-1 min-h-[44px] px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-all ${
+              isTony
+                ? 'bg-[#20262B] active:bg-[#283037] text-[#A9B4BD] border-[#E6B85C]/35 cursor-pointer'
+                : isHintStep1
+                  ? 'bg-[#E0A43B] active:bg-[#EBB24C] text-[#18130B] border-[#FCE2A8]/70'
+                  : isHintStep2
+                    ? 'bg-[#233230] active:bg-[#2B3E3B] text-[#B7DDD6] border-[#4AB3A6]/40'
+                    : isHintExhausted
+                      ? 'bg-[#1F272C]/70 text-[#7E8D96] border-white/10'
+                      : 'bg-[#2E7D73] disabled:opacity-50 text-white border-[#96DCD2]/40'
+            }`}>
+            {isTony ? (
+              <LockIcon size={12} className="text-[#E6B85C]" />
+            ) : (
+              <Sparkles size={13} className="shrink-0" />
+            )}
+            <span>{hintButtonLabel}</span>
           </button>
 
           <button

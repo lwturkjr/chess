@@ -170,6 +170,8 @@ export interface OpeningHintRecommendation {
   uci: string;
   san: string;
   message: string;
+  /** When true, highlight ONLY the origin square/piece (no destination highlight or arrow). */
+  originOnly?: boolean;
 }
 
 export interface OpeningVariationOption {
